@@ -71,7 +71,7 @@ async function loadState() {
   execSync(`tar -xzf - -C ${DIR}`, { input: tgz, maxBuffer: 512 * 1024 * 1024 });
   return true;
 }
-let lastTar = null, storedChunks = 0;
+let lastTar = null, storedChunks = 0, lastStateSave = 0;
 async function saveState() {
   const tar = execSync(`tar --sort=name -cf - -C ${DIR} .`, { maxBuffer: 512 * 1024 * 1024 });
   if (lastTar && tar.equals(lastTar)) return;
@@ -89,6 +89,7 @@ async function saveState() {
 // ---------- messages ----------
 const groups = {}; // every chat: { name, kind: 'group' | 'dm', size }
 let groupsDirty = false;
+let skip = new Set(); // chats Claude marked as not school: their messages are not saved
 const labels = {}; // WhatsApp Lists: { id: { name, deleted, chats: [jid] } }
 let hadLabels = false;
 function withLists() {
@@ -101,7 +102,7 @@ const pending = new Map();
 const TYPES = { conversation: 'text', extendedTextMessage: 'text', imageMessage: 'image', videoMessage: 'video', documentMessage: 'document', documentWithCaptionMessage: 'document', audioMessage: 'audio', stickerMessage: 'sticker', pollCreationMessage: 'poll', pollCreationMessageV3: 'poll', locationMessage: 'location', contactMessage: 'contact' };
 function take(m) {
   const chat = m.key?.remoteJid;
-  if (!chat || chat.endsWith('@broadcast') || chat.endsWith('@newsletter') || !m.message) return;
+  if (!chat || chat.endsWith('@broadcast') || chat.endsWith('@newsletter') || !m.message || skip.has(chat)) return;
   if (!isJidGroup(chat) && !m.key.fromMe && m.pushName && !groups[chat]?.name) { groups[chat] = { ...groups[chat], name: m.pushName, kind: 'dm' }; groupsDirty = true; }
   let msg = m.message;
   if (msg.ephemeralMessage) msg = msg.ephemeralMessage.message;
@@ -123,13 +124,13 @@ function take(m) {
 }
 let saved = 0;
 async function flush() {
-  const items = [...pending].slice(0, 200).map(([k, v]) => ({ k, v: seal(v) }));
+  const items = [...pending].slice(0, 100).map(([k, v]) => ({ k, v: seal(v) }));
   if (groupsDirty) { items.push({ k: 'groups', v: seal(withLists()) }, { k: 'labels', v: seal(labels) }); groupsDirty = false; }
   if (!items.length) return;
   await put(items);
   for (const it of items) pending.delete(it.k);
   saved += items.length;
-  if (pending.size) await flush();
+  if (pending.size) { await new Promise((ok) => setTimeout(ok, 1500)); await flush(); } // gentle on the free database
 }
 async function status(extra) {
   await put([{ k: 'status', v: seal({ at: new Date().toISOString(), mode: MODE, savedThisRun: saved, ...extra }) }]).catch(() => {});
@@ -151,6 +152,7 @@ if (MODE === 'run' && !had) { console.log('Not linked yet. Run with MODE=pair fi
 if (MODE === 'pair') { rmSync(DIR, { recursive: true, force: true }); mkdirSync(DIR, { recursive: true }); }
 
 if (MODE === 'run') {
+  for (const r of await list('school').catch(() => [])) if (r.k === 'school') skip = new Set(open(r.v).skip || []);
   for (const r of await list('labels').catch(() => [])) if (r.k === 'labels') { Object.assign(labels, open(r.v)); hadLabels = true; }
   for (const r of await list('groups').catch(() => [])) if (r.k === 'groups') for (const [jid, c] of Object.entries(open(r.v))) { const { lists, ...rest } = c; groups[jid] = rest; }
 }
@@ -229,7 +231,7 @@ const deadline = started + (MODE === 'pair' ? 25 * 60_000 : RUN_MS); // pairing 
 while (!stop && Date.now() < deadline) {
   await new Promise((ok) => setTimeout(ok, 20_000));
   await flush().catch((e) => console.log('save messages failed: ' + e.message));
-  if (everOpen) await saveState().catch((e) => console.log('save session failed: ' + e.message));
+  if (everOpen && Date.now() - lastStateSave > 120_000) { lastStateSave = Date.now(); await saveState().catch((e) => console.log('save session failed: ' + e.message)); }
 }
 stop = true;
 await flush().catch((e) => console.log('save messages failed: ' + e.message));

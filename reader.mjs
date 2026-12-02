@@ -133,7 +133,7 @@ async function flush() {
   if (pending.size) { await new Promise((ok) => setTimeout(ok, 1500)); await flush(); } // gentle on the free database
 }
 async function status(extra) {
-  await put([{ k: 'status', v: seal({ at: new Date().toISOString(), mode: MODE, savedThisRun: saved, ...extra }) }]).catch(() => {});
+  await put([{ k: 'status', v: seal({ at: new Date().toISOString(), mode: MODE, chain: process.env.CHAIN === '1', savedThisRun: saved, ...extra }) }]).catch(() => {});
 }
 
 // ---------- pairing code -> commit status (only Claude reads it; the code is useless to anyone else) ----------

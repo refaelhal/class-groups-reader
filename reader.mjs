@@ -171,7 +171,7 @@ function connect() {
     auth: state,
     ...(version ? { version } : {}),
     logger: pino({ level: MODE === 'pair' ? 'warn' : 'silent' }), // pairing runs only while the repo is private
-    browser: Browsers.macOS('Desktop'), // 'Desktop' + syncFullHistory asks the phone for the FULL chat history when linking
+    browser: Browsers.macOS('Chrome'), // ('Desktop' is refused when linking with a code); syncFullHistory still asks for the full history
     markOnlineOnConnect: false,
     syncFullHistory: true,
     shouldSyncHistoryMessage: () => true,

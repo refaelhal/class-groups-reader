@@ -1,5 +1,7 @@
 // Read-only WhatsApp reader for Rafael's class groups. Runs on GitHub Actions as a linked device
 // (like WhatsApp Web). It never sends messages, never marks anything as read and never shows "online".
+// It reads every chat (groups and private chats) and WhatsApp Lists (e.g. "Beit Sefer"); Claude decides
+// which chats are school ones and keeps mainly those.
 // What it keeps (the linked-device session and the group messages) goes straight to the school tracker
 // app's own database (/api/wa/*), which only lets in GitHub runs of this repo, proven with a GitHub OIDC
 // token, so there are no passwords or secrets anywhere. Nothing about messages or groups is ever printed,
@@ -11,7 +13,7 @@ import makeWASocket, { Browsers, DisconnectReason, useMultiFileAuthState, isJidG
 import pino from 'pino';
 import { gzipSync } from 'node:zlib';
 import { execSync } from 'node:child_process';
-import { mkdirSync, rmSync } from 'node:fs';
+import { mkdirSync, rmSync, readdirSync } from 'node:fs';
 
 const BASE = process.env.APP_URL || 'https://school-tracker-efi.pages.dev';
 const MODE = process.env.MODE || 'run';
@@ -85,13 +87,22 @@ async function saveState() {
 }
 
 // ---------- messages ----------
-const groups = {};
+const groups = {}; // every chat: { name, kind: 'group' | 'dm', size }
 let groupsDirty = false;
+const labels = {}; // WhatsApp Lists: { id: { name, deleted, chats: [jid] } }
+let hadLabels = false;
+function withLists() {
+  const out = {};
+  for (const [jid, c] of Object.entries(groups)) out[jid] = { ...c, kind: c.kind || (isJidGroup(jid) ? 'group' : 'dm'), lists: [] };
+  for (const l of Object.values(labels)) if (!l.deleted) for (const jid of l.chats || []) (out[jid] ??= { kind: isJidGroup(jid) ? 'group' : 'dm', lists: [] }).lists.push(l.name);
+  return out;
+}
 const pending = new Map();
 const TYPES = { conversation: 'text', extendedTextMessage: 'text', imageMessage: 'image', videoMessage: 'video', documentMessage: 'document', documentWithCaptionMessage: 'document', audioMessage: 'audio', stickerMessage: 'sticker', pollCreationMessage: 'poll', pollCreationMessageV3: 'poll', locationMessage: 'location', contactMessage: 'contact' };
 function take(m) {
   const chat = m.key?.remoteJid;
-  if (!chat || !isJidGroup(chat) || !m.message) return;
+  if (!chat || chat.endsWith('@broadcast') || chat.endsWith('@newsletter') || !m.message) return;
+  if (!isJidGroup(chat) && !m.key.fromMe && m.pushName && !groups[chat]?.name) { groups[chat] = { ...groups[chat], name: m.pushName, kind: 'dm' }; groupsDirty = true; }
   let msg = m.message;
   if (msg.ephemeralMessage) msg = msg.ephemeralMessage.message;
   if (msg.viewOnceMessage) msg = msg.viewOnceMessage.message;
@@ -113,7 +124,7 @@ function take(m) {
 let saved = 0;
 async function flush() {
   const items = [...pending].slice(0, 200).map(([k, v]) => ({ k, v: seal(v) }));
-  if (groupsDirty) { items.push({ k: 'groups', v: seal(groups) }); groupsDirty = false; }
+  if (groupsDirty) { items.push({ k: 'groups', v: seal(withLists()) }, { k: 'labels', v: seal(labels) }); groupsDirty = false; }
   if (!items.length) return;
   await put(items);
   for (const it of items) pending.delete(it.k);
@@ -139,6 +150,14 @@ const had = MODE === 'pair' ? false : await loadState();
 if (MODE === 'run' && !had) { console.log('Not linked yet. Run with MODE=pair first.'); process.exit(0); }
 if (MODE === 'pair') { rmSync(DIR, { recursive: true, force: true }); mkdirSync(DIR, { recursive: true }); }
 
+if (MODE === 'run') {
+  for (const r of await list('labels').catch(() => [])) if (r.k === 'labels') { Object.assign(labels, open(r.v)); hadLabels = true; }
+  for (const r of await list('groups').catch(() => [])) if (r.k === 'groups') for (const [jid, c] of Object.entries(open(r.v))) { const { lists, ...rest } = c; groups[jid] = rest; }
+}
+if (!hadLabels) {
+  // Lists only arrive in a full sync of WhatsApp's settings; forget the sync point so it comes again.
+  for (const f of readdirSync(DIR)) if (f.startsWith('app-state-sync-version')) rmSync(DIR + '/' + f);
+}
 const { state, saveCreds } = await useMultiFileAuthState(DIR);
 if (MODE === 'run' && !state.creds.registered) { console.log('Not linked yet. Run with MODE=pair first.'); process.exit(0); }
 const started = Date.now();
@@ -157,7 +176,7 @@ function connect() {
     syncFullHistory: false,
     printQRInTerminal: false,
     generateHighQualityLinkPreview: false,
-    shouldIgnoreJid: (jid) => !isJidGroup(jid),
+    shouldIgnoreJid: (jid) => !jid || jid.endsWith('@broadcast') || jid.endsWith('@newsletter'),
     getMessage: async () => undefined,
     qrTimeout: 170_000, // keeps each pairing code valid for almost 3 minutes
   });
@@ -173,11 +192,11 @@ function connect() {
       console.log('Connected');
       try {
         const all = await sock.groupFetchAllParticipating();
-        for (const [jid, g] of Object.entries(all)) groups[jid] = { name: g.subject, size: g.participants?.length || 0 };
+        for (const [jid, g] of Object.entries(all)) groups[jid] = { name: g.subject, kind: 'group', size: g.participants?.length || 0 };
         groupsDirty = true;
       } catch {}
       await saveState().catch((e) => console.log('save session failed: ' + e.message));
-      await status({ linked: true, groups: Object.keys(groups).length });
+      await status({ linked: true, chats: Object.keys(groups).length, lists: Object.values(labels).filter((l) => !l.deleted).map((l) => l.name) });
     }
     if (u.connection === 'close') {
       const code = u.lastDisconnect?.error?.output?.statusCode;
@@ -186,9 +205,18 @@ function connect() {
       if (!stop) setTimeout(connect, 3000);
     }
   });
+  sock.ev.on('labels.edit', (l) => { labels[l.id] = { ...labels[l.id], name: l.name, deleted: !!l.deleted, chats: labels[l.id]?.chats || [] }; groupsDirty = true; });
+  sock.ev.on('labels.association', ({ type, association: a }) => {
+    if (a.type !== 'label_jid') return;
+    const l = (labels[a.labelId] ??= { name: '', chats: [] });
+    l.chats = l.chats.filter((j) => j !== a.chatId);
+    if (type === 'add') l.chats.push(a.chatId);
+    groupsDirty = true;
+  });
+  sock.ev.on('contacts.upsert', (cs) => { for (const c of cs) if (c.id && (c.name || c.notify) && !groups[c.id]?.name) { groups[c.id] = { ...groups[c.id], name: c.name || c.notify, kind: isJidGroup(c.id) ? 'group' : 'dm' }; groupsDirty = true; } });
   sock.ev.on('groups.update', (ups) => { for (const g of ups) if (g.id && g.subject) { groups[g.id] = { ...groups[g.id], name: g.subject }; groupsDirty = true; } });
   sock.ev.on('messaging-history.set', ({ chats, messages }) => {
-    for (const c of chats || []) if (isJidGroup(c.id) && c.name && !groups[c.id]) { groups[c.id] = { name: c.name }; groupsDirty = true; }
+    for (const c of chats || []) if (c.id && c.name && !groups[c.id]?.name) { groups[c.id] = { ...groups[c.id], name: c.name, kind: isJidGroup(c.id) ? 'group' : 'dm' }; groupsDirty = true; }
     for (const m of messages || []) take(m);
   });
   sock.ev.on('messages.upsert', ({ messages }) => { for (const m of messages) take(m); });
@@ -212,7 +240,7 @@ if (loggedOut) {
   process.exit(1);
 }
 if (everOpen) await saveState().catch((e) => console.log('save session failed: ' + e.message));
-await status({ linked: !!state.creds.registered && everOpen });
+await status({ linked: !!state.creds.registered && everOpen, chats: Object.keys(groups).length, lists: Object.values(labels).filter((l) => !l.deleted).map((l) => l.name) });
 console.log(`Done. Saved ${saved} items. Linked: ${!!state.creds.registered}`);
 try { sock.end(undefined); } catch {}
 // Start the next run right away so the reader is (almost) always connected. The 30-minute schedule restarts the chain if it breaks.

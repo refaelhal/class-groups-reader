@@ -135,7 +135,7 @@ async function postCode(code) {
 }
 
 // ---------- main ----------
-const had = await loadState();
+const had = MODE === 'pair' ? false : await loadState();
 if (MODE === 'run' && !had) { console.log('Not linked yet. Run with MODE=pair first.'); process.exit(0); }
 if (MODE === 'pair') { rmSync(DIR, { recursive: true, force: true }); mkdirSync(DIR, { recursive: true }); }
 

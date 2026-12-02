@@ -91,6 +91,9 @@ async function saveState() {
 // ---------- messages ----------
 const groups = {}; // every chat: { name, kind: 'group' | 'dm', size }
 let groupsDirty = false;
+const people = {}; // who wrote: { jid: name } from WhatsApp names and contacts
+let peopleDirty = false;
+function person(jid, name) { if (jid && name && people[jid] !== name) { people[jid] = name; peopleDirty = true; } }
 let skip = new Set(); // chats Claude marked as not school: their messages are not saved
 const labels = {}; // WhatsApp Lists: { id: { name, deleted, chats: [jid] } }
 let hadLabels = false;
@@ -106,6 +109,9 @@ function take(m, live = false) {
   const chat = m.key?.remoteJid;
   if (!chat || chat.endsWith('@broadcast') || chat.endsWith('@newsletter') || !m.message || skip.has(chat)) return;
   if (!isJidGroup(chat) && !m.key.fromMe && m.pushName && !groups[chat]?.name) { groups[chat] = { ...groups[chat], name: m.pushName, kind: 'dm' }; groupsDirty = true; }
+  const author = m.key.fromMe ? '' : (m.key.participant || (isJidGroup(chat) ? '' : chat));
+  const authorAlt = m.key.participantAlt || m.key.participantPn || m.key.remoteJidAlt || '';
+  if (author && m.pushName) { person(author, m.pushName); if (authorAlt) person(authorAlt, m.pushName); }
   let msg = m.message;
   if (msg.ephemeralMessage) msg = msg.ephemeralMessage.message;
   if (msg.viewOnceMessage) msg = msg.viewOnceMessage.message;
@@ -118,7 +124,7 @@ function take(m, live = false) {
   const ctx = body.contextInfo;
   const quoted = ctx?.quotedMessage ? (ctx.quotedMessage.conversation || ctx.quotedMessage.extendedTextMessage?.text || ctx.quotedMessage.imageMessage?.caption || '') : '';
   const rec = {
-    id: m.key.id, chat, chatName: groups[chat]?.name || '', from: m.pushName || '', fromMe: !!m.key.fromMe,
+    id: m.key.id, chat, chatName: groups[chat]?.name || '', from: m.pushName || people[author] || people[authorAlt] || '', author, authorAlt: authorAlt || undefined, fromMe: !!m.key.fromMe,
     ts: Number(m.messageTimestamp) || Math.floor(Date.now() / 1000), type: TYPES[kind], text,
     fileName: body.fileName || '', quoted, poll: kind.startsWith('poll') ? (body.options || []).map((o) => o.optionName) : undefined,
   };
@@ -166,6 +172,7 @@ async function flush() {
   const all = [...pending];
   const big = all.filter(([k]) => k.startsWith('media:'));
   const items = (big.length ? big.slice(0, 1) : all.slice(0, 100)).map(([k, v]) => ({ k, v: seal(v) }));
+  if (peopleDirty) { items.push({ k: 'people', v: seal(people) }); peopleDirty = false; }
   if (groupsDirty) { items.push({ k: 'groups', v: seal(withLists()) }, { k: 'labels', v: seal(labels) }); groupsDirty = false; }
   if (!items.length) return;
   await put(items);
@@ -195,6 +202,7 @@ if (MODE === 'pair') { rmSync(DIR, { recursive: true, force: true }); mkdirSync(
 if (MODE === 'run') {
   for (const r of await list('school').catch(() => [])) if (r.k === 'school') skip = new Set(open(r.v).skip || []);
   for (const r of await list('labels').catch(() => [])) if (r.k === 'labels') { Object.assign(labels, open(r.v)); hadLabels = true; }
+  for (const r of await list('people').catch(() => [])) if (r.k === 'people') Object.assign(people, open(r.v));
   for (const r of await list('groups').catch(() => [])) if (r.k === 'groups') for (const [jid, c] of Object.entries(open(r.v))) { const { lists, ...rest } = c; groups[jid] = rest; }
 }
 if (!hadLabels) {
@@ -257,9 +265,12 @@ function connect() {
     if (type === 'add') l.chats.push(a.chatId);
     groupsDirty = true;
   });
-  sock.ev.on('contacts.upsert', (cs) => { for (const c of cs) if (c.id && (c.name || c.notify) && !groups[c.id]?.name) { groups[c.id] = { ...groups[c.id], name: c.name || c.notify, kind: isJidGroup(c.id) ? 'group' : 'dm' }; groupsDirty = true; } });
+  const contactNames = (cs) => { for (const c of cs) { const n = c.name || c.notify || c.verifiedName; if (n) { person(c.id, n); person(c.lid, n); person(c.phoneNumber, n); } } };
+  sock.ev.on('contacts.update', contactNames);
+  sock.ev.on('contacts.upsert', (cs) => { contactNames(cs); for (const c of cs) if (c.id && (c.name || c.notify) && !groups[c.id]?.name) { groups[c.id] = { ...groups[c.id], name: c.name || c.notify, kind: isJidGroup(c.id) ? 'group' : 'dm' }; groupsDirty = true; } });
   sock.ev.on('groups.update', (ups) => { for (const g of ups) if (g.id && g.subject) { groups[g.id] = { ...groups[g.id], name: g.subject }; groupsDirty = true; } });
-  sock.ev.on('messaging-history.set', ({ chats, messages }) => {
+  sock.ev.on('messaging-history.set', ({ chats, contacts, messages }) => {
+    contactNames(contacts || []);
     for (const c of chats || []) if (c.id && c.name && !groups[c.id]?.name) { groups[c.id] = { ...groups[c.id], name: c.name, kind: isJidGroup(c.id) ? 'group' : 'dm' }; groupsDirty = true; }
     for (const m of messages || []) take(m);
   });

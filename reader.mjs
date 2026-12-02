@@ -142,7 +142,7 @@ if (MODE === 'pair') { rmSync(DIR, { recursive: true, force: true }); mkdirSync(
 const { state, saveCreds } = await useMultiFileAuthState(DIR);
 if (MODE === 'run' && !state.creds.registered) { console.log('Not linked yet. Run with MODE=pair first.'); process.exit(0); }
 const started = Date.now();
-let stop = false, loggedOut = false, everOpen = false, codeAsked = false;
+let stop = false, loggedOut = false, everOpen = false, codeAsked = 0;
 
 function connect() {
   const sock = makeWASocket({
@@ -155,11 +155,12 @@ function connect() {
     generateHighQualityLinkPreview: false,
     shouldIgnoreJid: (jid) => !isJidGroup(jid),
     getMessage: async () => undefined,
+    qrTimeout: 170_000, // keeps each pairing code valid for almost 3 minutes
   });
   sock.ev.on('creds.update', saveCreds);
   sock.ev.on('connection.update', async (u) => {
-    if (MODE === 'pair' && u.qr && !codeAsked && !state.creds.registered) {
-      codeAsked = true;
+    if (MODE === 'pair' && u.qr && !state.creds.registered && Date.now() - codeAsked > 150_000) {
+      codeAsked = Date.now();
       const code = await sock.requestPairingCode(String(process.env.PHONE || '').replace(/\D/g, ''));
       await postCode(code.match(/.{1,4}/g).join('-'));
     }

@@ -1,0 +1,10 @@
+{
+  "name": "class-groups-reader",
+  "private": true,
+  "type": "module",
+  "description": "Read-only WhatsApp reader for school class groups (encrypted storage, no logging of content)",
+  "dependencies": {
+    "@whiskeysockets/baileys": "7.0.0",
+    "pino": "9.14.0"
+  }
+}

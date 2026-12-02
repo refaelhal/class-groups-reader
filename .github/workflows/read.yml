@@ -1,0 +1,41 @@
+name: Read class groups
+# Read-only WhatsApp reader. Each run stays connected ~20 minutes and then starts the next run,
+# so it is almost always connected. Logs never contain messages, names or groups.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'run, or pair (link WhatsApp with a pairing code)'
+        default: run
+      phone:
+        description: 'For pair: phone number with country code, digits only (972...)'
+        default: ''
+  # schedule is added once this repo is public (public repos have free unlimited Actions minutes)
+concurrency:
+  group: wa
+  cancel-in-progress: false
+permissions:
+  contents: read
+  statuses: write
+  actions: write
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Read
+        env:
+          WA_TOKEN: ${{ secrets.WA_TOKEN }}
+          WA_KEY: ${{ secrets.WA_KEY }}
+          MODE: ${{ inputs.mode || 'run' }}
+          PHONE: ${{ inputs.phone }}
+          RUN_MINUTES: ${{ github.event.repository.private && '3' || '20' }}
+          CHAIN: ${{ github.event.repository.private && '0' || '1' }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node reader.mjs

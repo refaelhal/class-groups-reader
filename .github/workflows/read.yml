@@ -13,7 +13,10 @@ on:
       phone:
         description: 'For pair: phone number with country code, digits only (972...)'
         default: ''
-  # schedule is added once this repo is public (public repos have free unlimited Actions minutes)
+  schedule:
+    # Safety net: restarts the reader if the chain of runs ever stops. Only runs when the repo is public
+    # (public repos have free unlimited Actions minutes); while it is waiting, a running reader is not interrupted.
+    - cron: '*/30 * * * *'
 concurrency:
   group: wa
   cancel-in-progress: false
@@ -24,6 +27,7 @@ permissions:
   id-token: write
 jobs:
   read:
+    if: github.event_name != 'schedule' || !github.event.repository.private
     runs-on: ubuntu-latest
     timeout-minutes: 28
     steps:

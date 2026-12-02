@@ -9,10 +9,12 @@
 //
 // MODE=pair  PHONE=972...  -> asks WhatsApp for an 8-letter pairing code and posts it as this commit's status
 // MODE=run                 -> stays connected for RUN_MINUTES, saving new group messages every 20 s
-import makeWASocket, { Browsers, DisconnectReason, useMultiFileAuthState, isJidGroup, fetchLatestWaWebVersion } from '@whiskeysockets/baileys';
+import makeWASocket, { Browsers, DisconnectReason, useMultiFileAuthState, isJidGroup, fetchLatestWaWebVersion, downloadMediaMessage } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { gzipSync } from 'node:zlib';
-import { execSync } from 'node:child_process';
+import { execSync, spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
 import { mkdirSync, rmSync, readdirSync } from 'node:fs';
 
 const BASE = process.env.APP_URL || 'https://school-tracker-efi.pages.dev';
@@ -100,7 +102,7 @@ function withLists() {
 }
 const pending = new Map();
 const TYPES = { conversation: 'text', extendedTextMessage: 'text', imageMessage: 'image', videoMessage: 'video', documentMessage: 'document', documentWithCaptionMessage: 'document', audioMessage: 'audio', stickerMessage: 'sticker', pollCreationMessage: 'poll', pollCreationMessageV3: 'poll', locationMessage: 'location', contactMessage: 'contact' };
-function take(m) {
+function take(m, live = false) {
   const chat = m.key?.remoteJid;
   if (!chat || chat.endsWith('@broadcast') || chat.endsWith('@newsletter') || !m.message || skip.has(chat)) return;
   if (!isJidGroup(chat) && !m.key.fromMe && m.pushName && !groups[chat]?.name) { groups[chat] = { ...groups[chat], name: m.pushName, kind: 'dm' }; groupsDirty = true; }
@@ -120,11 +122,50 @@ function take(m) {
     ts: Number(m.messageTimestamp) || Math.floor(Date.now() / 1000), type: TYPES[kind], text,
     fileName: body.fileName || '', quoted, poll: kind.startsWith('poll') ? (body.options || []).map((o) => o.optionName) : undefined,
   };
-  pending.set(`msg:${chat}:${m.key.id}`, rec);
+  const key = `msg:${chat}:${m.key.id}`;
+  if (live && (rec.type === 'image' || rec.type === 'audio' || (rec.type === 'document' && /pdf|image/.test(body.mimetype || '')))) {
+    const job = media(m, rec, key, body).catch(() => pending.set(key, rec)).finally(() => inMedia.delete(job)); // saved once the photo/voice note is handled
+    inMedia.add(job);
+    return;
+  }
+  pending.set(key, rec);
 }
+// ---------- photos, files and voice notes (new messages only) ----------
+let whisper = null; const waiting = new Map(); const inMedia = new Set();
+function transcriber() {
+  if (whisper) return whisper;
+  const p = spawn('python3', ['transcribe.py'], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const ready = new Promise((ok) => {
+    createInterface({ input: p.stdout }).on('line', (l) => {
+      try { const j = JSON.parse(l); if (j.ready) return ok(); waiting.get(j.path)?.(j); waiting.delete(j.path); } catch {}
+    });
+  });
+  p.on('exit', () => { whisper = null; for (const [, f] of waiting) f({ error: 'exit' }); waiting.clear(); });
+  whisper = { p, ready };
+  return whisper;
+}
+async function transcribe(buf) {
+  const path = `/tmp/voice-${Date.now()}-${Math.random().toString(36).slice(2)}.ogg`;
+  writeFileSync(path, buf);
+  const w = transcriber();
+  await w.ready;
+  return new Promise((ok) => { const t = setTimeout(() => ok(''), 180_000); waiting.set(path, (j) => { clearTimeout(t); ok(j.text || ''); }); w.p.stdin.write(path + '\n'); });
+}
+async function media(m, rec, key, body) {
+  const buf = await downloadMediaMessage(m, 'buffer', {});
+  if (rec.type === 'audio') rec.transcript = await transcribe(buf).catch(() => '');
+  else if (buf.length <= 1_000_000) {
+    pending.set('media:' + key.slice(4), { mime: body.mimetype || '', name: rec.fileName || '', b64: buf.toString('base64') });
+    rec.media = 'media:' + key.slice(4);
+  } else rec.mediaTooBig = buf.length;
+  pending.set(key, rec);
+}
+
 let saved = 0;
 async function flush() {
-  const items = [...pending].slice(0, 100).map(([k, v]) => ({ k, v: seal(v) }));
+  const all = [...pending];
+  const big = all.filter(([k]) => k.startsWith('media:'));
+  const items = (big.length ? big.slice(0, 1) : all.slice(0, 100)).map(([k, v]) => ({ k, v: seal(v) }));
   if (groupsDirty) { items.push({ k: 'groups', v: seal(withLists()) }, { k: 'labels', v: seal(labels) }); groupsDirty = false; }
   if (!items.length) return;
   await put(items);
@@ -222,7 +263,7 @@ function connect() {
     for (const c of chats || []) if (c.id && c.name && !groups[c.id]?.name) { groups[c.id] = { ...groups[c.id], name: c.name, kind: isJidGroup(c.id) ? 'group' : 'dm' }; groupsDirty = true; }
     for (const m of messages || []) take(m);
   });
-  sock.ev.on('messages.upsert', ({ messages }) => { for (const m of messages) take(m); });
+  sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of messages) take(m, type === 'notify'); });
   return sock;
 }
 let sock = connect();
@@ -234,6 +275,7 @@ while (!stop && Date.now() < deadline) {
   if (everOpen && Date.now() - lastStateSave > 120_000) { lastStateSave = Date.now(); await saveState().catch((e) => console.log('save session failed: ' + e.message)); }
 }
 stop = true;
+await Promise.race([Promise.all([...inMedia]), new Promise((ok) => setTimeout(ok, 120_000))]);
 await flush().catch((e) => console.log('save messages failed: ' + e.message));
 if (loggedOut) {
   console.log('WhatsApp logged this device out. Pair again.');

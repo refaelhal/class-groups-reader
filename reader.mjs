@@ -7,7 +7,7 @@
 //
 // MODE=pair  PHONE=972...  -> asks WhatsApp for an 8-letter pairing code and posts it as this commit's status
 // MODE=run                 -> stays connected for RUN_MINUTES, saving new group messages every 20 s
-import makeWASocket, { Browsers, DisconnectReason, useMultiFileAuthState, isJidGroup } from '@whiskeysockets/baileys';
+import makeWASocket, { Browsers, DisconnectReason, useMultiFileAuthState, isJidGroup, fetchLatestWaWebVersion } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { gzipSync } from 'node:zlib';
 import { execSync } from 'node:child_process';
@@ -142,13 +142,17 @@ if (MODE === 'pair') { rmSync(DIR, { recursive: true, force: true }); mkdirSync(
 const { state, saveCreds } = await useMultiFileAuthState(DIR);
 if (MODE === 'run' && !state.creds.registered) { console.log('Not linked yet. Run with MODE=pair first.'); process.exit(0); }
 const started = Date.now();
+// Use WhatsApp Web's current version: an old one makes linking fail ("Couldn't link device").
+const { version } = await fetchLatestWaWebVersion({}).catch(() => ({ version: undefined }));
+console.log('WhatsApp Web version: ' + (version ? version.join('.') : 'default'));
 let stop = false, loggedOut = false, everOpen = false, codeAsked = 0;
 
 function connect() {
   const sock = makeWASocket({
     auth: state,
-    logger: pino({ level: 'silent' }),
-    browser: Browsers.macOS('Desktop'),
+    ...(version ? { version } : {}),
+    logger: pino({ level: MODE === 'pair' ? 'warn' : 'silent' }), // pairing runs only while the repo is private
+    browser: Browsers.macOS('Chrome'),
     markOnlineOnConnect: false,
     syncFullHistory: false,
     printQRInTerminal: false,

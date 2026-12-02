@@ -171,9 +171,10 @@ function connect() {
     auth: state,
     ...(version ? { version } : {}),
     logger: pino({ level: MODE === 'pair' ? 'warn' : 'silent' }), // pairing runs only while the repo is private
-    browser: Browsers.macOS('Chrome'),
+    browser: Browsers.macOS('Desktop'), // 'Desktop' + syncFullHistory asks the phone for the FULL chat history when linking
     markOnlineOnConnect: false,
-    syncFullHistory: false,
+    syncFullHistory: true,
+    shouldSyncHistoryMessage: () => true,
     printQRInTerminal: false,
     generateHighQualityLinkPreview: false,
     shouldIgnoreJid: (jid) => !jid || jid.endsWith('@broadcast') || jid.endsWith('@newsletter'),
@@ -224,10 +225,9 @@ function connect() {
 }
 let sock = connect();
 
-const deadline = started + (MODE === 'pair' ? 10 * 60_000 : RUN_MS);
+const deadline = started + (MODE === 'pair' ? 25 * 60_000 : RUN_MS); // pairing stays on longer so the whole history arrives
 while (!stop && Date.now() < deadline) {
   await new Promise((ok) => setTimeout(ok, 20_000));
-  if (MODE === 'pair' && everOpen && state.creds.registered && Date.now() - started > 4 * 60_000) break; // let the first history sync land
   await flush().catch((e) => console.log('save messages failed: ' + e.message));
   if (everOpen) await saveState().catch((e) => console.log('save session failed: ' + e.message));
 }

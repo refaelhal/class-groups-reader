@@ -1,43 +1,39 @@
 // Read-only WhatsApp reader for Rafael's class groups. Runs on GitHub Actions as a linked device
 // (like WhatsApp Web). It never sends messages, never marks anything as read and never shows "online".
-// Everything it keeps (the linked-device session and the group messages) is encrypted with WA_KEY
-// before it leaves the runner, and stored in the school tracker app's database (/api/wa/*).
-// Nothing about messages or groups is ever printed, because this repo's logs may be public.
+// What it keeps (the linked-device session and the group messages) goes straight to the school tracker
+// app's own database (/api/wa/*), which only lets in GitHub runs of this repo, proven with a GitHub OIDC
+// token, so there are no passwords or secrets anywhere. Nothing about messages or groups is ever printed,
+// because this repo's logs are public.
 //
 // MODE=pair  PHONE=972...  -> asks WhatsApp for an 8-letter pairing code and posts it as this commit's status
 // MODE=run                 -> stays connected for RUN_MINUTES, saving new group messages every 20 s
 import makeWASocket, { Browsers, DisconnectReason, useMultiFileAuthState, isJidGroup } from '@whiskeysockets/baileys';
 import pino from 'pino';
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { gzipSync, gunzipSync } from 'node:zlib';
+import { gzipSync } from 'node:zlib';
 import { execSync } from 'node:child_process';
 import { mkdirSync, rmSync } from 'node:fs';
 
 const BASE = process.env.APP_URL || 'https://school-tracker-efi.pages.dev';
-const TOKEN = process.env.WA_TOKEN?.trim();
-const KEY = Buffer.from(process.env.WA_KEY?.trim() || '', 'base64');
 const MODE = process.env.MODE || 'run';
 const RUN_MS = (Number(process.env.RUN_MINUTES) || 20) * 60_000;
 const DIR = '/tmp/wa-auth';
-if (!TOKEN || KEY.length !== 32) { console.log('Missing WA_TOKEN / WA_KEY secrets'); process.exit(1); }
 
-// ---------- encryption + storage ----------
-const seal = (obj) => {
-  const iv = randomBytes(12);
-  const c = createCipheriv('aes-256-gcm', KEY, iv);
-  const body = Buffer.concat([c.update(gzipSync(Buffer.from(JSON.stringify(obj)))), c.final()]);
-  return Buffer.concat([iv, c.getAuthTag(), body]).toString('base64');
-};
-const open = (v) => {
-  const b = Buffer.from(v, 'base64');
-  const d = createDecipheriv('aes-256-gcm', KEY, b.subarray(0, 12));
-  d.setAuthTag(b.subarray(12, 28));
-  return JSON.parse(gunzipSync(Buffer.concat([d.update(b.subarray(28)), d.final()])).toString('utf8'));
-};
+// ---------- storage ----------
+const seal = (obj) => JSON.stringify(obj);
+const open = (v) => JSON.parse(v);
+let oidc = { at: 0, v: '' };
+async function idToken() {
+  if (Date.now() - oidc.at < 4 * 60_000) return oidc.v;
+  const u = process.env.ACTIONS_ID_TOKEN_REQUEST_URL, t = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  if (!u || !t) throw new Error('needs permissions: id-token: write');
+  const r = await fetch(u + '&audience=school-tracker-wa', { headers: { authorization: 'Bearer ' + t } });
+  oidc = { at: Date.now(), v: (await r.json()).value };
+  return oidc.v;
+}
 async function api(path, init = {}) {
   for (let i = 0; ; i++) {
     try {
-      const r = await fetch(BASE + path, { ...init, headers: { 'x-wa-token': TOKEN, 'content-type': 'application/json' }, signal: AbortSignal.timeout(30_000) });
+      const r = await fetch(BASE + path, { ...init, headers: { authorization: 'Bearer ' + (await idToken()), 'content-type': 'application/json' }, signal: AbortSignal.timeout(30_000) });
       if (!r.ok) throw new Error(path.split('?')[0] + ' ' + r.status);
       return await r.json();
     } catch (e) {

@@ -51,10 +51,10 @@ async function list(prefix) {
   const out = [];
   let since = 0, after = '';
   for (;;) {
-    const j = await api(`/api/wa/list?prefix=${encodeURIComponent(prefix)}&since=${since}&after=${encodeURIComponent(after)}&limit=1000`);
+    const j = await api(`/api/wa/list?order=k&prefix=${encodeURIComponent(prefix)}&since=${since}&after=${encodeURIComponent(after)}&limit=1000`);
     out.push(...j.rows);
     if (!j.more) return out;
-    since = j.rows.at(-1).at; after = j.rows.at(-1).k;
+    after = j.rows.at(-1).k; // walk by key: cheap reads (D1 free tier)
   }
 }
 

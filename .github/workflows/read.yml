@@ -56,3 +56,13 @@ jobs:
           CHAIN: ${{ github.event.repository.private && '0' || '1' }}
           GITHUB_TOKEN: ${{ github.token }}
         run: node reader.mjs
+      - name: Keep the chain alive after a crash
+        # If the reader crashed before starting its next run (e.g. the database was briefly down),
+        # wait a few minutes and start the next run anyway. A logged-out session stops by itself
+        # (the next run finds no saved login and exits without restarting).
+        if: ${{ failure() && (inputs.mode || 'run') == 'run' && !github.event.repository.private }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sleep 240
+          gh api -X POST repos/${{ github.repository }}/actions/workflows/read.yml/dispatches -f ref=${{ github.ref_name }} -f 'inputs[mode]=run' && echo 'next run started'

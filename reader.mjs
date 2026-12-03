@@ -109,7 +109,8 @@ function take(m, live = false) {
   const chat = m.key?.remoteJid;
   if (!chat || chat.endsWith('@broadcast') || chat.endsWith('@newsletter') || !m.message || skip.has(chat)) return;
   if (!isJidGroup(chat) && !m.key.fromMe && m.pushName && !groups[chat]?.name) { groups[chat] = { ...groups[chat], name: m.pushName, kind: 'dm' }; groupsDirty = true; }
-  const author = m.key.fromMe ? '' : (m.key.participant || (isJidGroup(chat) ? '' : chat));
+  // History-sync messages carry the group sender in m.participant, not m.key.participant (that left senders as '?').
+  const author = m.key.fromMe ? '' : (m.key.participant || m.participant || m.key.participantAlt || (isJidGroup(chat) ? '' : chat));
   const authorAlt = m.key.participantAlt || m.key.participantPn || m.key.remoteJidAlt || '';
   if (author && m.pushName) { person(author, m.pushName); if (authorAlt) person(authorAlt, m.pushName); }
   let msg = m.message;
@@ -244,7 +245,18 @@ function connect() {
       console.log('Connected');
       try {
         const all = await sock.groupFetchAllParticipating();
-        for (const [jid, g] of Object.entries(all)) groups[jid] = { name: g.subject, kind: 'group', size: g.participants?.length || 0 };
+        for (const [jid, g] of Object.entries(all)) {
+          const ps = g.participants || [];
+          // admins (usually the teacher / class staff) help Claude tell a teacher from a classmate
+          groups[jid] = { name: g.subject, kind: 'group', size: ps.length, admins: ps.filter((p) => p.admin).map((p) => p.id) };
+          // link each member's ids (lid <-> phone) so a name known under one id shows for the other; else show the number
+          for (const p of ps) {
+            const ids = [p.id, p.lid, p.phoneNumber, p.jid].filter(Boolean);
+            const pn = ids.find((x) => x.endsWith('@s.whatsapp.net'));
+            const name = ids.map((x) => people[x]).find(Boolean) || (pn ? pn.replace(/@.*/, '').replace(/^972/, '0') : '');
+            for (const x of ids) if (!people[x] || /^[0-9+]+$/.test(people[x])) person(x, name);
+          }
+        }
         groupsDirty = true;
       } catch {}
       await saveState().catch((e) => console.log('save session failed: ' + e.message));

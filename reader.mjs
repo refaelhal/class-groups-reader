@@ -15,7 +15,8 @@ import { gzipSync } from 'node:zlib';
 import { execSync, spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { mkdirSync, rmSync, readdirSync } from 'node:fs';
+import { mkdirSync, rmSync, readdirSync, readFileSync } from 'node:fs';
+import { randomBytes, createCipheriv, publicEncrypt, constants as cryptoC } from 'node:crypto';
 
 const BASE = process.env.APP_URL || 'https://school-tracker-efi.pages.dev';
 const MODE = process.env.MODE || 'run';
@@ -130,6 +131,7 @@ function take(m, live = false) {
     fileName: body.fileName || '', quoted, poll: kind.startsWith('poll') ? (body.options || []).map((o) => o.optionName) : undefined,
   };
   const key = `msg:${chat}:${m.key.id}`;
+  keepCopy(rec);
   if (live && (rec.type === 'image' || rec.type === 'audio' || (rec.type === 'document' && /pdf|image/.test(body.mimetype || '')))) {
     const job = media(m, rec, key, body).catch(() => pending.set(key, rec)).finally(() => inMedia.delete(job)); // saved once the photo/voice note is handled
     inMedia.add(job);
@@ -166,6 +168,28 @@ async function media(m, rec, key, body) {
     rec.media = 'media:' + key.slice(4);
   } else rec.mediaTooBig = buf.length;
   pending.set(key, rec);
+}
+
+// ---------- third copy, outside Cloudflare (his rule 5 Dec 22:13: Claude must ALWAYS be able to read the messages) ----------
+// Every message taken in this run also goes into /tmp/wa-copy.enc, uploaded as this run's artifact (kept 3 days). It is
+// encrypted with the public key in this repo (AES-256-GCM, key wrapped with RSA-OAEP); only Claude's private key, kept
+// outside GitHub, opens it. So this public repo's artifacts show nothing, and the messages survive any database outage.
+const copy = [];
+let copyDirty = false;
+function keepCopy(rec) { if (MODE === 'run' && !skip.has(rec.chat)) { copy.push({ ...rec }); copyDirty = true; } }
+function writeCopy() {
+  if (!copyDirty) return;
+  try {
+    const names = {};
+    for (const r of copy) if (groups[r.chat]?.name) names[r.chat] = groups[r.chat].name;
+    const plain = Buffer.from(JSON.stringify({ at: new Date().toISOString(), names, msgs: copy }));
+    const k = randomBytes(32), iv = randomBytes(12);
+    const c = createCipheriv('aes-256-gcm', k, iv);
+    const d = Buffer.concat([c.update(gzipSync(plain)), c.final()]);
+    const wrapped = publicEncrypt({ key: readFileSync(new URL('./wa-copy-public.pem', import.meta.url)), padding: cryptoC.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' }, k);
+    writeFileSync('/tmp/wa-copy.enc', JSON.stringify({ v: 1, k: wrapped.toString('base64'), iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), d: d.toString('base64') }));
+    copyDirty = false;
+  } catch (e) { console.log('copy failed: ' + e.message); }
 }
 
 let saved = 0;
@@ -294,11 +318,13 @@ let sock = connect();
 const deadline = started + (MODE === 'pair' ? 25 * 60_000 : RUN_MS); // pairing stays on longer so the whole history arrives
 while (!stop && Date.now() < deadline) {
   await new Promise((ok) => setTimeout(ok, 20_000));
+  writeCopy();
   await flush().catch((e) => console.log('save messages failed: ' + e.message));
   if (everOpen && Date.now() - lastStateSave > 120_000) { lastStateSave = Date.now(); await saveState().catch((e) => console.log('save session failed: ' + e.message)); }
 }
 stop = true;
 await Promise.race([Promise.all([...inMedia]), new Promise((ok) => setTimeout(ok, 120_000))]);
+writeCopy();
 await flush().catch((e) => console.log('save messages failed: ' + e.message));
 if (loggedOut) {
   console.log('WhatsApp logged this device out. Pair again.');

@@ -56,6 +56,16 @@ jobs:
           CHAIN: ${{ github.event.repository.private && '0' || '1' }}
           GITHUB_TOKEN: ${{ github.token }}
         run: node reader.mjs
+      - name: Encrypted copy of this run's messages (only Claude's private key opens it)
+        if: ${{ always() && (inputs.mode || 'run') == 'run' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: wa-copy-${{ github.run_id }}
+          path: /tmp/wa-copy.enc
+          retention-days: 3
+          if-no-files-found: ignore
+          compression-level: 0
       - name: Keep the chain alive after a crash
         # If the reader crashed before starting its next run (e.g. the database was briefly down),
         # wait a few minutes and start the next run anyway. A logged-out session stops by itself

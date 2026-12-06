@@ -248,6 +248,23 @@ const started = Date.now();
 const { version } = await fetchLatestWaWebVersion({}).catch(() => ({ version: undefined }));
 console.log('WhatsApp Web version: ' + (version ? version.join('.') : 'default'));
 let stop = false, loggedOut = false, everOpen = false, codeAsked = 0;
+// REFETCH='chat|anchorId|anchorTsMs|targetId' (one run only): asks the phone for the messages just before anchorId,
+// then downloads targetId's file again (WhatsApp re-uploads it if the old link expired) into the encrypted copy.
+// 6 Dec: the teacher's 'ריכוז בגרויות' PDF came before files over 1 MB were kept.
+const [rfChat, rfAnchor, rfTs, rfTarget] = String(process.env.REFETCH || '').split('|');
+let rfAsked = false, rfDone = false;
+async function refetchFile(m, sock) {
+  if (rfDone || m.key?.id !== rfTarget) return;
+  rfDone = true;
+  try {
+    const buf = await downloadMediaMessage(m, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage });
+    let msg = m.message || {}; if (msg.documentWithCaptionMessage) msg = msg.documentWithCaptionMessage.message || {};
+    const body = msg.documentMessage || msg.imageMessage || {};
+    copyMedia.push({ key: `media:${rfChat}:${rfTarget}`, mime: body.mimetype || '', name: body.fileName || '', b64: buf.toString('base64') });
+    copyDirty = true; writeCopy();
+    console.log('Refetch: file saved to the encrypted copy (' + buf.length + ' bytes)');
+  } catch (e) { rfDone = false; console.log('Refetch download failed: ' + e.message); }
+}
 
 function connect() {
   const sock = makeWASocket({
@@ -291,6 +308,10 @@ function connect() {
         groupsDirty = true;
       } catch {}
       await saveState().catch((e) => console.log('save session failed: ' + e.message));
+      if (MODE === 'run' && rfChat && !rfAsked) {
+        rfAsked = true;
+        await sock.fetchMessageHistory(15, { remoteJid: rfChat, id: rfAnchor, fromMe: false }, Number(rfTs)).then(() => console.log('Refetch: asked the phone')).catch((e) => console.log('Refetch ask failed: ' + e.message));
+      }
       await status({ linked: true, chats: Object.keys(groups).length, lists: Object.values(labels).filter((l) => !l.deleted).map((l) => l.name) });
     }
     if (u.connection === 'close') {
@@ -315,9 +336,9 @@ function connect() {
   sock.ev.on('messaging-history.set', ({ chats, contacts, messages }) => {
     contactNames(contacts || []);
     for (const c of chats || []) if (c.id && c.name && !groups[c.id]?.name) { groups[c.id] = { ...groups[c.id], name: c.name, kind: isJidGroup(c.id) ? 'group' : 'dm' }; groupsDirty = true; }
-    for (const m of messages || []) take(m);
+    for (const m of messages || []) { take(m); if (rfTarget) refetchFile(m, sock); }
   });
-  sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of messages) take(m, type === 'notify'); });
+  sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of messages) { take(m, type === 'notify'); if (rfTarget) refetchFile(m, sock); } });
   return sock;
 }
 let sock = connect();

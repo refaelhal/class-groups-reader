@@ -13,6 +13,9 @@ on:
       phone:
         description: 'For pair: phone number with country code, digits only (972...)'
         default: ''
+      refetch:
+        description: 'Get one old file again: chat|anchorMsgId|anchorTimeMs|fileMsgId (empty = none)'
+        default: ''
   schedule:
     # Safety net: restarts the reader if the chain of runs ever stops. Only runs when the repo is public
     # (public repos have free unlimited Actions minutes); while it is waiting, a running reader is not interrupted.
@@ -52,6 +55,7 @@ jobs:
         env:
           MODE: ${{ inputs.mode || 'run' }}
           PHONE: ${{ inputs.phone }}
+          REFETCH: ${{ inputs.refetch }}
           RUN_MINUTES: ${{ inputs.minutes || (github.event.repository.private && '3' || '20') }}
           CHAIN: ${{ github.event.repository.private && '0' || '1' }}
           GITHUB_TOKEN: ${{ github.token }}

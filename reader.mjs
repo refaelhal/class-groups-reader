@@ -163,10 +163,16 @@ async function transcribe(buf) {
 async function media(m, rec, key, body) {
   const buf = await downloadMediaMessage(m, 'buffer', {});
   if (rec.type === 'audio') rec.transcript = await transcribe(buf).catch(() => '');
-  else if (buf.length <= 1_000_000) {
-    pending.set('media:' + key.slice(4), { mime: body.mimetype || '', name: rec.fileName || '', b64: buf.toString('base64') });
-    rec.media = 'media:' + key.slice(4);
-  } else rec.mediaTooBig = buf.length;
+  else {
+    if (buf.length <= 1_000_000) {
+      pending.set('media:' + key.slice(4), { mime: body.mimetype || '', name: rec.fileName || '', b64: buf.toString('base64') });
+      rec.media = 'media:' + key.slice(4);
+    } else rec.mediaTooBig = buf.length;
+    // Every photo/file also goes whole into the encrypted copy, whatever its size (5 Dec: the teacher's
+    // 'ריכוז בגרויות' PDF, over the database's 1 MB, was lost).
+    if (buf.length <= 40_000_000 && !skip.has(rec.chat)) { copyMedia.push({ key: 'media:' + key.slice(4), mime: body.mimetype || '', name: rec.fileName || '', b64: buf.toString('base64') }); copyDirty = true; }
+  }
+  keepCopy(rec); // again, now with the transcript / media key (the later copy wins when read)
   pending.set(key, rec);
 }
 
@@ -175,6 +181,7 @@ async function media(m, rec, key, body) {
 // encrypted with the public key in this repo (AES-256-GCM, key wrapped with RSA-OAEP); only Claude's private key, kept
 // outside GitHub, opens it. So this public repo's artifacts show nothing, and the messages survive any database outage.
 const copy = [];
+const copyMedia = []; // photos/files over 1 MB (the database keeps only up to 1 MB)
 let copyDirty = false;
 function keepCopy(rec) { if (MODE === 'run' && !skip.has(rec.chat)) { copy.push({ ...rec }); copyDirty = true; } }
 function writeCopy() {
@@ -182,7 +189,7 @@ function writeCopy() {
   try {
     const names = {};
     for (const r of copy) if (groups[r.chat]?.name) names[r.chat] = groups[r.chat].name;
-    const plain = Buffer.from(JSON.stringify({ at: new Date().toISOString(), names, msgs: copy }));
+    const plain = Buffer.from(JSON.stringify({ at: new Date().toISOString(), names, msgs: copy, media: copyMedia }));
     const k = randomBytes(32), iv = randomBytes(12);
     const c = createCipheriv('aes-256-gcm', k, iv);
     const d = Buffer.concat([c.update(gzipSync(plain)), c.final()]);

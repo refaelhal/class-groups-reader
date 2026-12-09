@@ -76,6 +76,12 @@ async function loadState() {
 }
 let lastTar = null, storedChunks = 0, lastStateSave = 0;
 async function saveState() {
+  // 9 Dec: a save taken while Baileys was rewriting creds.json stored an EMPTY creds.json and the link was lost.
+  // Never store a session whose creds.json is missing, empty or not valid JSON; keep the last good copy instead.
+  try {
+    const c = JSON.parse(readFileSync(DIR + '/creds.json', 'utf8'));
+    if (!c || !c.noiseKey || !c.signedIdentityKey) throw new Error('incomplete');
+  } catch (e) { console.log('session not saved: creds.json not ready (' + e.message + ')'); return; }
   const tar = execSync(`tar --sort=name -cf - -C ${DIR} .`, { maxBuffer: 512 * 1024 * 1024 });
   if (lastTar && tar.equals(lastTar)) return;
   const b64 = gzipSync(tar).toString('base64');
@@ -228,7 +234,7 @@ async function postCode(code) {
 
 // ---------- main ----------
 const had = MODE === 'pair' ? false : await loadState();
-if (MODE === 'run' && !had) { console.log('Not linked yet. Run with MODE=pair first.'); process.exit(0); }
+if (MODE === 'run' && !had) { console.log('Not linked yet. Run with MODE=pair first.'); await status({ linked: false, reason: 'no session saved' }).catch(() => {}); process.exit(0); }
 if (MODE === 'pair') { rmSync(DIR, { recursive: true, force: true }); mkdirSync(DIR, { recursive: true }); }
 
 if (MODE === 'run') {
@@ -242,7 +248,7 @@ if (!hadLabels) {
   for (const f of readdirSync(DIR)) if (f.startsWith('app-state-sync-version')) rmSync(DIR + '/' + f);
 }
 const { state, saveCreds } = await useMultiFileAuthState(DIR);
-if (MODE === 'run' && !state.creds.registered) { console.log('Not linked yet. Run with MODE=pair first.'); process.exit(0); }
+if (MODE === 'run' && !state.creds.registered) { console.log('Not linked yet. Run with MODE=pair first.'); await status({ linked: false, reason: 'session has no sign-in data' }).catch(() => {}); process.exit(0); }
 const started = Date.now();
 // Use WhatsApp Web's current version: an old one makes linking fail ("Couldn't link device").
 const { version } = await fetchLatestWaWebVersion({}).catch(() => ({ version: undefined }));

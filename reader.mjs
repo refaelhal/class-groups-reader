@@ -16,7 +16,8 @@ import { execSync, spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { mkdirSync, rmSync, readdirSync, readFileSync } from 'node:fs';
-import { randomBytes, createCipheriv, publicEncrypt, constants as cryptoC } from 'node:crypto';
+import { randomBytes, createCipheriv, createDecipheriv, publicEncrypt, constants as cryptoC } from 'node:crypto';
+import { existsSync } from 'node:fs';
 
 const BASE = process.env.APP_URL || 'https://school-tracker-efi.pages.dev';
 const MODE = process.env.MODE || 'run';
@@ -61,29 +62,67 @@ async function list(prefix) {
 
 // The session folder travels as an encrypted tar.gz, split into chunks under state:0, state:1, ...
 const CHUNK = 1_400_000;
-async function loadState() {
+// Second copy of the session, NOT in the database (10 Dec: D1 hit its daily limit, every session save failed for hours).
+// Each run keeps an AES-GCM encrypted copy in /tmp/wa-session-backup, which the workflow stores in the Actions cache.
+// The key is the repo secret WA_SESSION_KEY: fork PRs can read caches but never secrets, so the copy is useless to them.
+const BACKUP = '/tmp/wa-session-backup/session.enc';
+const SKEY = /^[0-9a-f]{64}$/i.test(process.env.WA_SESSION_KEY || '') ? Buffer.from(process.env.WA_SESSION_KEY, 'hex') : null;
+function credsOk() {
+  try { const c = JSON.parse(readFileSync(DIR + '/creds.json', 'utf8')); return !!(c && c.noiseKey && c.signedIdentityKey); } catch { return false; }
+}
+function backupWrite(tar) {
+  if (!SKEY) return;
+  try {
+    mkdirSync('/tmp/wa-session-backup', { recursive: true });
+    const iv = randomBytes(12), c = createCipheriv('aes-256-gcm', SKEY, iv);
+    const d = Buffer.concat([c.update(gzipSync(tar)), c.final()]);
+    writeFileSync(BACKUP, JSON.stringify({ at: Date.now(), iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), d: d.toString('base64') }));
+  } catch (e) { console.log('session backup failed: ' + e.message); }
+}
+function backupRead() {
+  if (!SKEY || !existsSync(BACKUP)) return null;
+  try {
+    const b = JSON.parse(readFileSync(BACKUP, 'utf8'));
+    const dc = createDecipheriv('aes-256-gcm', SKEY, Buffer.from(b.iv, 'base64'));
+    dc.setAuthTag(Buffer.from(b.tag, 'base64'));
+    return { at: b.at, tgz: Buffer.concat([dc.update(Buffer.from(b.d, 'base64')), dc.final()]) };
+  } catch (e) { console.log('session backup unreadable: ' + e.message); return null; }
+}
+function extract(tgz) {
   rmSync(DIR, { recursive: true, force: true });
   mkdirSync(DIR, { recursive: true });
-  const rows = (await list('state:')).sort((a, b) => Number(a.k.slice(6)) - Number(b.k.slice(6)));
-  if (!rows.length) return false;
-  storedChunks = rows.length;
-  const parts = rows.map((r) => open(r.v));
-  const n = parts[0].n;
-  if (parts.length < n) throw new Error('session incomplete');
-  const tgz = Buffer.from(parts.slice(0, n).map((p) => p.d).join(''), 'base64');
   execSync(`tar -xzf - -C ${DIR}`, { input: tgz, maxBuffer: 512 * 1024 * 1024 });
-  return true;
+}
+async function loadState() {
+  let db = null;
+  try {
+    const rows = (await list('state:')).sort((a, b) => Number(a.k.slice(6)) - Number(b.k.slice(6)));
+    if (rows.length) {
+      storedChunks = rows.length;
+      const parts = rows.map((r) => open(r.v));
+      const n = parts[0].n;
+      if (parts.length >= n) db = { at: Math.max(...rows.map((r) => Number(r.at) || 0)), tgz: Buffer.from(parts.slice(0, n).map((p) => p.d).join(''), 'base64') };
+    }
+  } catch (e) { console.log('database session read failed: ' + e.message); }
+  const bk = backupRead();
+  // Newest good copy wins; if it turns out broken (e.g. empty creds.json), the other one is used.
+  const order = [db, bk].filter(Boolean).sort((a, b) => b.at - a.at);
+  for (const s of order) {
+    extract(s.tgz);
+    if (credsOk()) { console.log('session from ' + (s === db ? 'database' : 'backup')); return true; }
+  }
+  rmSync(DIR, { recursive: true, force: true });
+  mkdirSync(DIR, { recursive: true });
+  return false;
 }
 let lastTar = null, storedChunks = 0, lastStateSave = 0;
 async function saveState() {
   // 9 Dec: a save taken while Baileys was rewriting creds.json stored an EMPTY creds.json and the link was lost.
   // Never store a session whose creds.json is missing, empty or not valid JSON; keep the last good copy instead.
-  try {
-    const c = JSON.parse(readFileSync(DIR + '/creds.json', 'utf8'));
-    if (!c || !c.noiseKey || !c.signedIdentityKey) throw new Error('incomplete');
-  } catch (e) { console.log('session not saved: creds.json not ready (' + e.message + ')'); return; }
+  if (!credsOk()) { console.log('session not saved: creds.json not ready'); return; }
   const tar = execSync(`tar --sort=name -cf - -C ${DIR} .`, { maxBuffer: 512 * 1024 * 1024 });
   if (lastTar && tar.equals(lastTar)) return;
+  backupWrite(tar); // first, so a database failure can't lose it
   const b64 = gzipSync(tar).toString('base64');
   const chunks = [];
   for (let i = 0; i < b64.length; i += CHUNK) chunks.push(b64.slice(i, i + CHUNK));

@@ -53,7 +53,29 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 U
+# Oracle reclaims an Always Free server that looks idle for 7 days (CPU, network AND memory all under 20%).
+# Hold ~25% of the memory (and touch it every 10 min) so the server never counts as idle. Costs nothing.
+cat > /usr/local/bin/keep-active.py <<'P'
+import os, time
+m = os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
+b = bytearray(int(m * 0.25))
+while True:
+    for i in range(0, len(b), 4096):
+        b[i] = (b[i] + 1) % 256
+    time.sleep(600)
+P
+cat > /etc/systemd/system/keep-active.service <<'U'
+[Unit]
+Description=Keep the free server from being reclaimed as idle
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/keep-active.py
+Restart=always
+Nice=19
+[Install]
+WantedBy=multi-user.target
+U
 git config --system --add safe.directory /opt/wa-reader
 systemctl daemon-reload
 systemctl enable --now wa-reader-update.timer
+systemctl enable --now keep-active.service
 systemctl enable --now wa-reader.service

@@ -138,6 +138,10 @@ function take(m, live = false) {
   };
   const key = `msg:${chat}:${m.key.id}`;
   keepCopy(rec);
+  // 10 Dec: a re-pair pours in the WHOLE history of every chat (~55k rows in one go) and that used up the database's
+  // free daily limits. Old history is never needed: store only the last 4 days (covers an outage), the rest stays in
+  // the encrypted run copy.
+  if (!live && rec.ts < Date.now() / 1000 - 4 * 86400) return;
   if (live && (rec.type === 'image' || rec.type === 'audio' || (rec.type === 'document' && /pdf|image/.test(body.mimetype || '')))) {
     const job = media(m, rec, key, body).catch(() => pending.set(key, rec)).finally(() => inMedia.delete(job)); // saved once the photo/voice note is handled
     inMedia.add(job);

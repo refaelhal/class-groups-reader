@@ -51,6 +51,12 @@ jobs:
         with:
           path: ~/.cache/huggingface
           key: whisper-medium-v1
+      - name: Session backup (encrypted, outside the database)
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/wa-session-backup
+          key: wa-session-${{ github.run_id }}
+          restore-keys: wa-session-
       - name: Read
         env:
           MODE: ${{ inputs.mode || 'run' }}
@@ -59,7 +65,15 @@ jobs:
           RUN_MINUTES: ${{ inputs.minutes || (github.event.repository.private && '3' || '20') }}
           CHAIN: ${{ github.event.repository.private && '0' || '1' }}
           GITHUB_TOKEN: ${{ github.token }}
+          WA_SESSION_KEY: ${{ secrets.WA_SESSION_KEY }}
         run: node reader.mjs
+      - name: Save the session backup
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/wa-session-backup
+          key: wa-session-${{ github.run_id }}
       - name: Encrypted copy of this run's messages (only Claude's private key opens it)
         if: ${{ always() && (inputs.mode || 'run') == 'run' }}
         continue-on-error: true

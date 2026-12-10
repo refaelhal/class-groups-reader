@@ -28,10 +28,27 @@ const SERVER = !!process.env.WA_DIR;
 // Oracle reclaims an Always Free server that looks idle for 7 days. On the small x86 server only CPU and network count
 // (memory doesn't), so in server mode keep the CPU busy ~8 min every hour at the lowest priority (p95 CPU > 20%).
 // The reader itself is never slowed: the busy loop runs niced in a child and is killed with the reader.
-if (SERVER) {
+const SUPERVISOR = SERVER && MODE === 'run' && !process.env.READER_CHILD;
+if (SUPERVISOR) {
   const busy = () => { try { const c = spawn('nice', ['-n', '19', process.execPath, '-e', 'const t=Date.now()+8*60e3;while(Date.now()<t){}'], { stdio: 'ignore' }); process.once('exit', () => { try { c.kill(); } catch {} }); } catch {} };
   setTimeout(busy, 60_000).unref();
   setInterval(busy, 60 * 60_000).unref();
+  // The always-on server also holds the app's main database (dbserver.mjs, his choice 10 Dec: no daily limit). This
+  // process stays up for it (and its tunnel keeps one address); the WhatsApp reader runs as a child that is restarted
+  // whenever it ends (every RUN_MINUTES, after a disconnect, or while not linked yet).
+  const { startDbServer } = await import('./dbserver.mjs');
+  try { startDbServer({ appKey: (process.env.APP_KEY || '').trim(), appUrl: BASE, file: process.env.DB_FILE || '/home/wa/app.sqlite' }); }
+  catch (e) { console.log('[db] failed to start: ' + e.message); }
+  let child = null;
+  process.once('exit', () => { try { child?.kill(); } catch {} });
+  const runReader = () => {
+    const at = Date.now();
+    child = spawn(process.execPath, [new URL(import.meta.url).pathname], { env: { ...process.env, READER_CHILD: '1' }, stdio: 'inherit' });
+    // A quick end (not linked yet, no network) waits 5 min; a normal end restarts at once.
+    child.on('exit', () => setTimeout(runReader, Date.now() - at < 60_000 ? 5 * 60_000 : 15_000));
+  };
+  runReader();
+  await new Promise(() => {}); // the supervisor never ends; systemd restarts it only on update/crash
 }
 
 // ---------- storage ----------

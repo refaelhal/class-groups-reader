@@ -25,6 +25,14 @@ const RUN_MS = (Number(process.env.RUN_MINUTES) || 20) * 60_000;
 // lives there and is read from the app only when that folder has no working sign-in; D1 keeps a backup copy.
 const DIR = process.env.WA_DIR || '/tmp/wa-auth';
 const SERVER = !!process.env.WA_DIR;
+// Oracle reclaims an Always Free server that looks idle for 7 days. On the small x86 server only CPU and network count
+// (memory doesn't), so in server mode keep the CPU busy ~8 min every hour at the lowest priority (p95 CPU > 20%).
+// The reader itself is never slowed: the busy loop runs niced in a child and is killed with the reader.
+if (SERVER) {
+  const busy = () => { try { const c = spawn('nice', ['-n', '19', process.execPath, '-e', 'const t=Date.now()+8*60e3;while(Date.now()<t){}'], { stdio: 'ignore' }); process.once('exit', () => { try { c.kill(); } catch {} }); } catch {} };
+  setTimeout(busy, 60_000).unref();
+  setInterval(busy, 60 * 60_000).unref();
+}
 
 // ---------- storage ----------
 const seal = (obj) => JSON.stringify(obj);

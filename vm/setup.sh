@@ -54,7 +54,8 @@ Persistent=true
 WantedBy=timers.target
 U
 # Oracle reclaims an Always Free server that looks idle for 7 days (CPU, network AND memory all under 20%).
-# Hold ~25% of the memory (and touch it every 10 min) so the server never counts as idle. Costs nothing.
+# Hold ~25% of the memory (and touch it every 10 min) so the server never counts as idle (A1 counts memory).
+# The x86 micro server counts only CPU + network: reader.mjs keeps the CPU busy ~8 min/hour at the lowest priority.
 cat > /usr/local/bin/keep-active.py <<'P'
 import os, time
 m = os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')

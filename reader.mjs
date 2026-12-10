@@ -21,13 +21,17 @@ import { randomBytes, createCipheriv, publicEncrypt, constants as cryptoC } from
 const BASE = process.env.APP_URL || 'https://school-tracker-efi.pages.dev';
 const MODE = process.env.MODE || 'run';
 const RUN_MS = (Number(process.env.RUN_MINUTES) || 20) * 60_000;
-const DIR = '/tmp/wa-auth';
+// SERVER mode (10 Dec, his choice "an always-on free server"): WA_DIR = a folder that survives restarts. The session
+// lives there and is read from the app only when that folder has no working sign-in; D1 keeps a backup copy.
+const DIR = process.env.WA_DIR || '/tmp/wa-auth';
+const SERVER = !!process.env.WA_DIR;
 
 // ---------- storage ----------
 const seal = (obj) => JSON.stringify(obj);
 const open = (v) => JSON.parse(v);
 let oidc = { at: 0, v: '' };
 async function idToken() {
+  if (process.env.APP_KEY) return process.env.APP_KEY.trim(); // the always-on server signs in with a key, not GitHub
   if (Date.now() - oidc.at < 4 * 60_000) return oidc.v;
   const u = process.env.ACTIONS_ID_TOKEN_REQUEST_URL, t = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
   if (!u || !t) throw new Error('needs permissions: id-token: write');
@@ -193,7 +197,7 @@ async function media(m, rec, key, body) {
 const copy = [];
 const copyMedia = []; // photos/files over 1 MB (the database keeps only up to 1 MB)
 let copyDirty = false;
-function keepCopy(rec) { if (MODE === 'run' && !skip.has(rec.chat)) { copy.push({ ...rec }); copyDirty = true; } }
+function keepCopy(rec) { if (MODE === 'run' && !SERVER && !skip.has(rec.chat)) { copy.push({ ...rec }); copyDirty = true; } }
 function writeCopy() {
   if (!copyDirty) return;
   try {
@@ -228,6 +232,7 @@ async function status(extra) {
 
 // ---------- pairing code -> commit status (only Claude reads it; the code is useless to anyone else) ----------
 async function postCode(code) {
+  if (SERVER) { await put([{ k: 'pairing', v: seal({ code, at: new Date().toISOString() }) }]).catch(() => {}); console.log('Pairing code saved for Claude'); return; }
   const repo = process.env.GITHUB_REPOSITORY, sha = process.env.GITHUB_SHA, gh = process.env.GITHUB_TOKEN;
   const r = await fetch(`https://api.github.com/repos/${repo}/statuses/${sha}`, {
     method: 'POST', headers: { authorization: `Bearer ${gh}`, accept: 'application/vnd.github+json' },
@@ -237,9 +242,16 @@ async function postCode(code) {
 }
 
 // ---------- main ----------
-const had = MODE === 'pair' ? false : await loadState();
+let localOk = false;
+if (SERVER && MODE === 'run') {
+  mkdirSync(DIR, { recursive: true });
+  try { const c = JSON.parse(readFileSync(DIR + '/creds.json', 'utf8')); localOk = !!(c && c.registered && c.noiseKey); } catch {}
+}
+const had = MODE === 'pair' ? false : localOk ? true : await loadState();
+if (SERVER && MODE === 'run' && !had && process.env.PHONE) { console.log('No session anywhere: run this server once with MODE=pair.'); }
 if (MODE === 'run' && !had) { console.log('Not linked yet. Run with MODE=pair first.'); await status({ linked: false, reason: 'no session saved' }).catch(() => {}); process.exit(0); }
 if (MODE === 'pair') { rmSync(DIR, { recursive: true, force: true }); mkdirSync(DIR, { recursive: true }); }
+if (localOk) storedChunks = (await list('state:').catch(() => [])).length; // so the backup save replaces the old chunks
 
 if (MODE === 'run') {
   for (const r of await list('school').catch(() => [])) if (r.k === 'school') skip = new Set(open(r.v).skip || []);

@@ -179,7 +179,7 @@ function take(m, live = false, bf = null) {
   const wantMedia = MEDIA_TYPES.has(rec.type) && (bf ? !bf.have.has('media:' + key.slice(4)) : live);
   if (bf && !wantMedia && bf.known.has(key)) return; // the backfill re-saves only what is missing
   if (wantMedia) {
-    const job = media(m, rec, key, body).then(() => bf?.ok(rec), (e) => { bf?.fail(rec, e); pending.set(key, rec); }).finally(() => { inMedia.delete(job); soon(); }); // saved once the photo/voice note is handled
+    const job = media(m, rec, key, body, !!bf).then(() => bf?.ok(rec), (e) => { bf?.fail(rec, e); pending.set(key, rec); }).finally(() => { inMedia.delete(job); soon(); }); // saved once the photo/voice note is handled
     inMedia.add(job);
     return job;
   }
@@ -244,7 +244,7 @@ async function transcribe(buf) {
 }
 const PART = 1_400_000; // base64 chars per stored part (the database takes items up to 1.9 MB)
 const MAX_FILE = 40_000_000;
-async function media(m, rec, key, body) {
+async function media(m, rec, key, body, old = false) {
   // reuploadRequest: when the file's link on WhatsApp's servers expired (old messages), his phone uploads it again.
   // Baileys 7.0.0 checks error.status, but its own 'Failed to fetch stream' error carries output.statusCode, so its
   // reupload never fired (12 Dec: the 29.9 test board failed). Ask the phone ourselves, then download again.
@@ -256,8 +256,10 @@ async function media(m, rec, key, body) {
     return get();
   });
   if (rec.type === 'audio') {
-    rec.transcript = await transcribe(buf).catch(() => '');
-    if (!rec.transcript) rec.transcribeFailed = true; // the server still judges it (who sent it, the chat around it)
+    // 12 Dec: transcribing old voice notes one after another on the 1 GB server swapped it to a crawl (the backfill and
+    // the database stalled). Old ones keep the audio file only; Claude transcribes them itself when needed.
+    if (!old) rec.transcript = await transcribe(buf).catch(() => '');
+    if (!old && !rec.transcript) rec.transcribeFailed = true; // the server still judges it (who sent it, the chat around it)
     if (buf.length <= 1_000_000) { pending.set('media:' + key.slice(4), { mime: body.mimetype || '', name: '', b64: buf.toString('base64') }); rec.media = 'media:' + key.slice(4); } else rec.mediaTooBig = buf.length;
   } else {
     // His rule 12 Dec 18:14: files too ("everything it can sensibly see"): the text of a PDF / Word / PowerPoint goes
@@ -440,6 +442,7 @@ async function sweep(chats, st) {
   await bfSave(st);
 }
 async function bfJob(job, chats, st) {
+  bfLog.push({ at: new Date().toISOString().slice(11, 19), ev: 'job' }); await bfSave(st);
   // (2) priority targets: ask for the few messages just before the message that came after each target
   for (const t of job.targets || []) {
     if (stop) return;
@@ -453,6 +456,7 @@ async function bfJob(job, chats, st) {
     await bfPages(t.chat, { id: after.id, fromMe: !!after.fromMe, ts: after.ts }, tgtTs, st, data, () => data.have.has(`media:${t.chat}:${t.id}`), 20);
     console.log('backfill target ' + (data.have.has(`media:${t.chat}:${t.id}`) ? 'saved' : 'not saved yet'));
   }
+  bfLog.push({ at: new Date().toISOString().slice(11, 19), ev: 'walk' }); await bfSave(st);
   // (3) the whole walk, chat by chat
   let tries = 0, silentRow = 0;
   const queue = [...chats];

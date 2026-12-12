@@ -411,8 +411,12 @@ async function backfill() {
   let job = null, st = null;
   // 12 Dec: a busy database answer was read as "no job, no progress" and the empty progress was saved over the real one.
   // Load until it really answers; save nothing before that.
+  // After a restart the database's tunnel address is new and the app learns it only at the next hello (up to 5 min):
+  // until then reads come from a partial copy. So the school list is (re)loaded here, and an empty one means "wait".
   for (let i = 0; !st; i++) {
     try {
+      for (const r of await list('school')) if (r.k === 'school') { skip = new Set(open(r.v).skip || []); keep = new Set(open(r.v).keep || []); }
+      if (!keep.size) throw new Error('no school list yet');
       const rows = await list('backfill');
       st = { chats: {} };
       for (const r of rows) { if (r.k === 'backfill') job = open(r.v); if (r.k === 'backfill-status') st = { chats: {}, ...open(r.v) }; }
@@ -483,7 +487,7 @@ async function bfJob(job, chats, st) {
     silentRow = 0;
     if (r !== 'stopped') { c.done = r; await bfSave(st); }
   }
-  if (chats.every((ch) => st.chats[ch]?.done)) { st.done = true; console.log('backfill done'); }
+  if (chats.length && chats.every((ch) => st.chats[ch]?.done)) { st.done = true; console.log('backfill done'); }
   await bfSave(st);
 }
 
@@ -593,7 +597,7 @@ function connect() {
         await sock.fetchMessageHistory(15, { remoteJid: rfChat, id: rfAnchor, fromMe: false }, Number(rfTs)).then(() => console.log('Refetch: asked the phone')).catch((e) => console.log('Refetch ask failed: ' + e.message));
       }
       await status({ linked: true, chats: Object.keys(groups).length, lists: Object.values(labels).filter((l) => !l.deleted).map((l) => l.name) });
-      if (SERVER && MODE === 'run' && !bfStarted) { bfStarted = true; setTimeout(() => backfill().catch((e) => console.log('backfill stopped: ' + e.message)), 30_000); }
+      if (SERVER && MODE === 'run' && !bfStarted) { bfStarted = true; setTimeout(() => backfill().catch((e) => console.log('backfill stopped: ' + e.message)), 6 * 60_000); }
     }
     if (u.connection === 'close') {
       const code = u.lastDisconnect?.error?.output?.statusCode;

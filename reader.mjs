@@ -330,6 +330,7 @@ async function status(extra) {
 // from the database are saved too. Progress lives in 'backfill-status', so a restart goes on where it stopped.
 // Every run also sweeps the last 4 days of every school chat for a photo/file that was missed (never miss one again).
 let bfStarted = false, bfWait = null;
+const bfLog = []; // last asks/answers, shown in 'backfill-status' (the server has no log Claude can read)
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 function bfFeed(m) {
   const w = bfWait;
@@ -344,8 +345,9 @@ function askPage(chat, anchor, count = 50) {
     w.bump = () => { clearTimeout(w.timer); w.timer = setTimeout(done, 10_000); }; // the phone's answer can come in a few parts
     bfWait = w;
     w.timer = setTimeout(done, 90_000);
+    bfLog.push({ at: new Date().toISOString().slice(11, 19), ev: 'ask', chat: chat.slice(-6), id: anchor.id.slice(0, 8), ts: anchor.ts }); bfLog.splice(0, bfLog.length - 15);
     curSock.fetchMessageHistory(count, { remoteJid: chat, id: anchor.id, fromMe: !!anchor.fromMe }, anchor.ts * 1000)
-      .catch((e) => { console.log('backfill ask failed: ' + e.message); done(); });
+      .catch((e) => { bfLog.push({ ev: 'askfail', e: String(e.message).slice(0, 80) }); done(); });
   });
 }
 async function bfLoad(chat, st) {
@@ -366,7 +368,15 @@ async function bfPages(chat, anchor, until, st, data, stopWhen = () => false, co
   let pages = 0, empty = 0;
   while (!stop && pages < 300) {
     const got = await askPage(chat, anchor, count);
-    if (!got.length) { if (++empty >= 2) return pages ? 'start' : 'silent'; await sleep(20_000); continue; }
+    if (!got.length) {
+      if (++empty >= 2) {
+        // 12 Dec: the phone ignored some anchors. Try once more from the stored message just older than the anchor.
+        const alt = data.msgs.find((x) => x.ts < anchor.ts && x.id !== anchor.id);
+        if (empty === 2 && alt) { anchor = { id: alt.id, fromMe: !!alt.fromMe, ts: alt.ts }; await sleep(5000); continue; }
+        return pages ? 'start' : 'silent';
+      }
+      await sleep(20_000); continue;
+    }
     empty = 0; pages++; st.pages = (st.pages || 0) + 1;
     let oldest = anchor;
     for (const m of got) {
@@ -387,7 +397,7 @@ async function bfPages(chat, anchor, until, st, data, stopWhen = () => false, co
   }
   return stop ? 'stopped' : 'done';
 }
-async function bfSave(st) { st.at = new Date().toISOString(); await put([{ k: 'backfill-status', v: seal(st) }]).catch(() => {}); }
+async function bfSave(st) { st.at = new Date().toISOString(); st.log = bfLog; await put([{ k: 'backfill-status', v: seal(st) }]).catch(() => {}); }
 async function backfill() {
   let job = null, st = { chats: {} };
   for (const r of await list('backfill').catch(() => [])) { if (r.k === 'backfill') job = open(r.v); if (r.k === 'backfill-status') st = { chats: {}, ...open(r.v) }; }
@@ -408,7 +418,7 @@ async function sweep(chats, st) {
     if (!data.msgs.length || !miss().length) continue;
     const top = data.msgs[0];
     console.log(`sweep: ${miss().length} missed file(s) in a school chat`);
-    await bfPages(chat, { id: top.id, fromMe: !!top.fromMe, ts: top.ts + 1 }, recent, st, data, () => !miss().length);
+    await bfPages(chat, { id: top.id, fromMe: !!top.fromMe, ts: top.ts }, recent, st, data, () => !miss().length);
   }
   st.sweptAt = new Date().toISOString();
   await bfSave(st);
@@ -427,7 +437,7 @@ async function bfJob(job, chats, st) {
     console.log('backfill target ' + (data.have.has(`media:${t.chat}:${t.id}`) ? 'saved' : 'not saved yet'));
   }
   // (3) the whole walk, chat by chat
-  let tries = 0;
+  let tries = 0, silentRow = 0;
   const queue = [...chats];
   for (const chat of queue) {
     if (stop) return;
@@ -436,14 +446,18 @@ async function bfJob(job, chats, st) {
     const data = await bfLoad(chat, st);
     const top = data.msgs[0];
     if (!top) { c.done = 'no messages'; continue; }
-    const from = c.cursor || { id: top.id, fromMe: !!top.fromMe, ts: top.ts + 1 };
+    const from = c.cursor || { id: top.id, fromMe: !!top.fromMe, ts: top.ts };
     const r = await bfPages(chat, from, job.since || 0, st, data);
     if (r === 'silent') {
-      // the phone didn't answer (asleep / offline): try again later in this run, then in the next run
-      st.note = 'phone did not answer ' + new Date().toISOString(); await bfSave(st);
-      if (++tries > 6) return;
-      await sleep(20 * 60_000); queue.push(chat); continue;
+      // the phone didn't answer for this chat: go on with the others, come back to it at the end (rest 20 min only
+      // when every chat left in the queue was silent in a row)
+      c.silent = (c.silent || 0) + 1; st.note = 'phone did not answer ' + new Date().toISOString(); await bfSave(st);
+      silentRow++;
+      if (++tries > 40) return;
+      if (silentRow >= chats.filter((ch) => !st.chats[ch]?.done).length) { silentRow = 0; await sleep(20 * 60_000); }
+      queue.push(chat); continue;
     }
+    silentRow = 0;
     if (r !== 'stopped') { c.done = r; await bfSave(st); }
   }
   if (chats.every((ch) => st.chats[ch]?.done)) { st.done = true; console.log('backfill done'); }
@@ -577,7 +591,8 @@ function connect() {
   sock.ev.on('contacts.update', contactNames);
   sock.ev.on('contacts.upsert', (cs) => { contactNames(cs); for (const c of cs) if (c.id && (c.name || c.notify) && !groups[c.id]?.name) { groups[c.id] = { ...groups[c.id], name: c.name || c.notify, kind: isJidGroup(c.id) ? 'group' : 'dm' }; groupsDirty = true; } });
   sock.ev.on('groups.update', (ups) => { for (const g of ups) if (g.id && g.subject) { groups[g.id] = { ...groups[g.id], name: g.subject }; groupsDirty = true; } });
-  sock.ev.on('messaging-history.set', ({ chats, contacts, messages }) => {
+  sock.ev.on('messaging-history.set', ({ chats, contacts, messages, syncType }) => {
+    bfLog.push({ at: new Date().toISOString().slice(11, 19), ev: 'history', syncType, n: (messages || []).length, chats: new Set((messages || []).map((x) => x.key?.remoteJid)).size }); bfLog.splice(0, bfLog.length - 15);
     contactNames(contacts || []);
     for (const c of chats || []) if (c.id && c.name && !groups[c.id]?.name) { groups[c.id] = { ...groups[c.id], name: c.name, kind: isJidGroup(c.id) ? 'group' : 'dm' }; groupsDirty = true; }
     for (const m of messages || []) { if (!bfFeed(m)) take(m); if (rfTarget) refetchFile(m, sock); }

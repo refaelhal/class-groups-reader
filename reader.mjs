@@ -77,11 +77,11 @@ async function api(path, init = {}) {
   }
 }
 const put = (items, del = []) => api('/api/wa/put', { method: 'POST', body: JSON.stringify({ items, del }) });
-async function list(prefix) {
+async function list(prefix, limit = 1000) {
   const out = [];
   let since = 0, after = '';
   for (;;) {
-    const j = await api(`/api/wa/list?order=k&prefix=${encodeURIComponent(prefix)}&since=${since}&after=${encodeURIComponent(after)}&limit=1000`);
+    const j = await api(`/api/wa/list?order=k&prefix=${encodeURIComponent(prefix)}&since=${since}&after=${encodeURIComponent(after)}&limit=${limit}`);
     if (j.dbDown) throw new Error('database busy'); // the KV fallback copy is partial: never treat it as the full list
     out.push(...j.rows);
     if (!j.more) return out;
@@ -352,7 +352,7 @@ function askPage(chat, anchor, count = 50) {
   });
 }
 async function bfLoad(chat, st) {
-  const msgs = (await list(`msg:${chat}:`)).map((r) => { try { return open(r.v); } catch { return null; } }).filter(Boolean);
+  const msgs = (await list(`msg:${chat}:`, 250)).map((r) => { try { return open(r.v); } catch { return null; } }).filter(Boolean);
   const known = new Set(msgs.map((x) => `msg:${chat}:${x.id}`));
   if (!msgs.length) throw new Error('no messages read'); // database busy: try this chat later, never walk it blind
   // 12 Dec: listing every stored file of a big chat (values included) was too big for the server (it answered dbDown,
@@ -406,8 +406,16 @@ async function bfPages(chat, anchor, until, st, data, stopWhen = () => false, co
 }
 async function bfSave(st) { st.at = new Date().toISOString(); st.log = bfLog; await put([{ k: 'backfill-status', v: seal(st) }]).catch(() => {}); }
 async function backfill() {
-  let job = null, st = { chats: {} };
-  for (const r of await list('backfill').catch(() => [])) { if (r.k === 'backfill') job = open(r.v); if (r.k === 'backfill-status') st = { chats: {}, ...open(r.v) }; }
+  let job = null, st = null;
+  // 12 Dec: a busy database answer was read as "no job, no progress" and the empty progress was saved over the real one.
+  // Load until it really answers; save nothing before that.
+  for (let i = 0; !st; i++) {
+    try {
+      const rows = await list('backfill');
+      st = { chats: {} };
+      for (const r of rows) { if (r.k === 'backfill') job = open(r.v); if (r.k === 'backfill-status') st = { chats: {}, ...open(r.v) }; }
+    } catch (e) { if (stop || i > 60) return; await sleep(60_000); }
+  }
   const chats = [...new Set([...(job?.order || []), ...keep])].filter((c) => keep.has(c));
   await sweep(chats, st);
   if (job && st.jobAt !== (job.at || '')) st = { chats: {}, jobAt: job.at || '', failed: st.failed || {} }; // a new job starts fresh
@@ -453,7 +461,7 @@ async function bfJob(job, chats, st) {
     const c = (st.chats[chat] ??= {});
     if (c.done) continue;
     let data = null;
-    for (let i = 0; i < 5 && !data; i++) data = await bfLoad(chat, st).catch(async (e) => { if (/no messages/.test(e.message)) return { msgs: [] }; await sleep(30_000); return null; });
+    for (let i = 0; i < 5 && !data; i++) data = await bfLoad(chat, st).catch(async (e) => { if (/no messages/.test(e.message)) return { msgs: [] }; bfLog.push({ at: new Date().toISOString().slice(11, 19), ev: 'loadfail', chat: chat.slice(-6), e: String(e.message).slice(0, 60) }); await bfSave(st); await sleep(60_000); return null; });
     if (!data) { queue.push(chat); if (++tries > 40) return; continue; }
     const top = data.msgs[0];
     if (!top) { c.done = 'no messages'; continue; }

@@ -82,6 +82,7 @@ async function list(prefix) {
   let since = 0, after = '';
   for (;;) {
     const j = await api(`/api/wa/list?order=k&prefix=${encodeURIComponent(prefix)}&since=${since}&after=${encodeURIComponent(after)}&limit=1000`);
+    if (j.dbDown) throw new Error('database busy'); // the KV fallback copy is partial: never treat it as the full list
     out.push(...j.rows);
     if (!j.more) return out;
     after = j.rows.at(-1).k; // walk by key: cheap reads (D1 free tier)
@@ -351,9 +352,12 @@ function askPage(chat, anchor, count = 50) {
   });
 }
 async function bfLoad(chat, st) {
-  const msgs = (await list(`msg:${chat}:`).catch(() => [])).map((r) => { try { return open(r.v); } catch { return null; } }).filter(Boolean);
+  const msgs = (await list(`msg:${chat}:`)).map((r) => { try { return open(r.v); } catch { return null; } }).filter(Boolean);
   const known = new Set(msgs.map((x) => `msg:${chat}:${x.id}`));
-  const have = new Set((await list(`media:${chat}:`).catch(() => [])).map((r) => r.k));
+  if (!msgs.length) throw new Error('no messages read'); // database busy: try this chat later, never walk it blind
+  // 12 Dec: listing every stored file of a big chat (values included) was too big for the server (it answered dbDown,
+  // empty). A message whose file is stored carries its key in 'media', so the messages alone tell what is there.
+  const have = new Set(msgs.filter((x) => x.media).map((x) => x.media));
   for (const [id, n] of Object.entries(st.failed || {})) if (n >= 3 && id.startsWith(chat + ':')) have.add('media:' + id); // gave up on it
   for (const x of msgs) if (x.mediaTooBig) have.add(`media:${chat}:${x.id}`); // over 40 MB: only its name is kept
   msgs.sort((x, y) => y.ts - x.ts);
@@ -416,7 +420,8 @@ async function sweep(chats, st) {
   const recent = Math.floor(Date.now() / 1000) - 4 * 86400;
   for (const chat of chats) {
     if (stop) return;
-    const data = await bfLoad(chat, st);
+    const data = await bfLoad(chat, st).catch(() => null);
+    if (!data) continue;
     const miss = () => data.msgs.filter((x) => x.ts >= recent && MEDIA_TYPES.has(x.type) && !data.have.has(`media:${chat}:${x.id}`));
     if (!data.msgs.length || !miss().length) continue;
     const top = data.msgs[0];
@@ -430,7 +435,8 @@ async function bfJob(job, chats, st) {
   // (2) priority targets: ask for the few messages just before the message that came after each target
   for (const t of job.targets || []) {
     if (stop) return;
-    const data = await bfLoad(t.chat, st);
+    const data = await bfLoad(t.chat, st).catch(() => null);
+    if (!data) continue;
     if (data.have.has(`media:${t.chat}:${t.id}`)) continue;
     const i = data.msgs.findIndex((x) => x.id === t.id);
     const after = i > 0 ? data.msgs[i - 1] : data.msgs[0];
@@ -446,7 +452,9 @@ async function bfJob(job, chats, st) {
     if (stop) return;
     const c = (st.chats[chat] ??= {});
     if (c.done) continue;
-    const data = await bfLoad(chat, st);
+    let data = null;
+    for (let i = 0; i < 5 && !data; i++) data = await bfLoad(chat, st).catch(async (e) => { if (/no messages/.test(e.message)) return { msgs: [] }; await sleep(30_000); return null; });
+    if (!data) { queue.push(chat); if (++tries > 40) return; continue; }
     const top = data.msgs[0];
     if (!top) { c.done = 'no messages'; continue; }
     const from = c.cursor || { id: top.id, fromMe: !!top.fromMe, ts: top.ts };

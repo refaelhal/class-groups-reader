@@ -171,7 +171,7 @@ function take(m, live = false) {
   // free daily limits. Old history is never needed: store only the last 4 days (covers an outage), the rest stays in
   // the encrypted run copy.
   if (!live && rec.ts < Date.now() / 1000 - 4 * 86400) return;
-  if (live && (rec.type === 'image' || rec.type === 'audio' || (rec.type === 'document' && /pdf|image/.test(body.mimetype || '')))) {
+  if (live && (rec.type === 'image' || rec.type === 'audio' || rec.type === 'document')) {
     const job = media(m, rec, key, body).catch(() => pending.set(key, rec)).finally(() => { inMedia.delete(job); soon(); }); // saved once the photo/voice note is handled
     inMedia.add(job);
     return;
@@ -192,10 +192,33 @@ async function safeFlush() {
   try { await flushing; } finally { flushing = null; }
 }
 // ---------- photos, files and voice notes (new messages only) ----------
+async function docText(buf, name) {
+  if (buf.length > 40_000_000) return '';
+  const f = `/tmp/wa-doc-${randomBytes(6).toString('hex')}`;
+  writeFileSync(f, buf);
+  try {
+    return await new Promise((ok) => {
+      const p = spawn('python3', ['doctext.py', f, name || ''], { stdio: ['ignore', 'pipe', 'ignore'] });
+      let out = ''; p.stdout.on('data', (d) => { out += d; });
+      const t = setTimeout(() => { p.kill(); ok(''); }, 60_000);
+      p.on('close', () => { clearTimeout(t); ok(out.trim().slice(0, 4000)); });
+      p.on('error', () => { clearTimeout(t); ok(''); });
+    });
+  } finally { rmSync(f, { force: true }); }
+}
+// The server's daily self-update only pulls the code: install new Python packages (e.g. pypdf) by itself, once.
+if (SERVER) {
+  try {
+    const want = readFileSync(new URL('./requirements.txt', import.meta.url), 'utf8');
+    let have = ''; try { have = readFileSync('/opt/wa-reader/.venv/.req', 'utf8'); } catch {}
+    if (want !== have) spawn('bash', ['-c', 'pip install -q -r requirements.txt && cp requirements.txt .venv/.req'], { stdio: 'ignore', detached: false }).on('error', () => {});
+  } catch {}
+}
 let whisper = null; const waiting = new Map(); const inMedia = new Set();
 function transcriber() {
   if (whisper) return whisper;
-  const p = spawn('python3', ['transcribe.py'], { stdio: ['pipe', 'pipe', 'ignore'] });
+  // The free server has 1 GB: 'medium' doesn't fit there (it swapped or died, and the voice note stayed unread).
+  const p = spawn('python3', ['transcribe.py'], { stdio: ['pipe', 'pipe', 'ignore'], env: { ...process.env, WHISPER_MODEL: process.env.WHISPER_MODEL || (SERVER ? 'small' : 'medium') } });
   const ready = new Promise((ok) => {
     createInterface({ input: p.stdout }).on('line', (l) => {
       try { const j = JSON.parse(l); if (j.ready) return ok(); waiting.get(j.path)?.(j); waiting.delete(j.path); } catch {}
@@ -214,8 +237,13 @@ async function transcribe(buf) {
 }
 async function media(m, rec, key, body) {
   const buf = await downloadMediaMessage(m, 'buffer', {});
-  if (rec.type === 'audio') rec.transcript = await transcribe(buf).catch(() => '');
-  else {
+  if (rec.type === 'audio') {
+    rec.transcript = await transcribe(buf).catch(() => '');
+    if (!rec.transcript) rec.transcribeFailed = true; // the server still judges it (who sent it, the chat around it)
+  } else {
+    // His rule 12 Dec 18:14: files too ("everything it can sensibly see"): the text of a PDF / Word / PowerPoint goes
+    // with the message so the server judges what the file says, not only its name.
+    if (rec.type === 'document' && !/^image\//.test(body.mimetype || '')) rec.docText = await docText(buf, rec.fileName).catch(() => '') || undefined;
     if (buf.length <= 1_000_000) {
       pending.set('media:' + key.slice(4), { mime: body.mimetype || '', name: rec.fileName || '', b64: buf.toString('base64') });
       rec.media = 'media:' + key.slice(4);

@@ -245,7 +245,15 @@ const PART = 1_400_000; // base64 chars per stored part (the database takes item
 const MAX_FILE = 40_000_000;
 async function media(m, rec, key, body) {
   // reuploadRequest: when the file's link on WhatsApp's servers expired (old messages), his phone uploads it again.
-  const buf = await downloadMediaMessage(m, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: (x) => curSock.updateMediaMessage(x) });
+  // Baileys 7.0.0 checks error.status, but its own 'Failed to fetch stream' error carries output.statusCode, so its
+  // reupload never fired (12 Dec: the 29.9 test board failed). Ask the phone ourselves, then download again.
+  const get = () => downloadMediaMessage(m, 'buffer', {});
+  const buf = await get().catch(async (e) => {
+    const code = e?.output?.statusCode ?? e?.status;
+    if (![403, 404, 410].includes(code) || !curSock) throw e;
+    await curSock.updateMediaMessage(m); // his phone uploads the file again and the message gets the new link
+    return get();
+  });
   if (rec.type === 'audio') {
     rec.transcript = await transcribe(buf).catch(() => '');
     if (!rec.transcript) rec.transcribeFailed = true; // the server still judges it (who sent it, the chat around it)

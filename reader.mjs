@@ -172,11 +172,24 @@ function take(m, live = false) {
   // the encrypted run copy.
   if (!live && rec.ts < Date.now() / 1000 - 4 * 86400) return;
   if (live && (rec.type === 'image' || rec.type === 'audio' || (rec.type === 'document' && /pdf|image/.test(body.mimetype || '')))) {
-    const job = media(m, rec, key, body).catch(() => pending.set(key, rec)).finally(() => inMedia.delete(job)); // saved once the photo/voice note is handled
+    const job = media(m, rec, key, body).catch(() => pending.set(key, rec)).finally(() => { inMedia.delete(job); soon(); }); // saved once the photo/voice note is handled
     inMedia.add(job);
     return;
   }
   pending.set(key, rec);
+  if (live) soon();
+}
+// His rule 12 Dec 18:00: a new message must be judged the same second it arrives. A live message is saved ~1 s after
+// it comes in (a burst is sent together), not at the next 20 s save. The 20 s loop stays for history and retries.
+let soonTimer = null, flushing = null;
+function soon() {
+  if (soonTimer || MODE === 'pair') return;
+  soonTimer = setTimeout(() => { soonTimer = null; safeFlush().catch((e) => console.log('save messages failed: ' + e.message)); }, 800);
+}
+async function safeFlush() {
+  while (flushing) await flushing.catch(() => {});
+  flushing = flush();
+  try { await flushing; } finally { flushing = null; }
 }
 // ---------- photos, files and voice notes (new messages only) ----------
 let whisper = null; const waiting = new Map(); const inMedia = new Set();
@@ -394,13 +407,13 @@ const deadline = started + (MODE === 'pair' ? 25 * 60_000 : RUN_MS); // pairing 
 while (!stop && Date.now() < deadline) {
   await new Promise((ok) => setTimeout(ok, 20_000));
   writeCopy();
-  await flush().catch((e) => console.log('save messages failed: ' + e.message));
+  await safeFlush().catch((e) => console.log('save messages failed: ' + e.message));
   if (everOpen && Date.now() - lastStateSave > 120_000) { lastStateSave = Date.now(); await saveState().catch((e) => console.log('save session failed: ' + e.message)); }
 }
 stop = true;
 await Promise.race([Promise.all([...inMedia]), new Promise((ok) => setTimeout(ok, 120_000))]);
 writeCopy();
-await flush().catch((e) => console.log('save messages failed: ' + e.message));
+await safeFlush().catch((e) => console.log('save messages failed: ' + e.message));
 if (loggedOut) {
   console.log('WhatsApp logged this device out. Pair again.');
   await put([], Array.from({ length: storedChunks }, (_, i) => 'state:' + i)).catch(() => {});

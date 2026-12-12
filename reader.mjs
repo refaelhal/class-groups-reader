@@ -384,7 +384,10 @@ async function bfPages(chat, anchor, until, st, data, stopWhen = () => false, co
       if (ts && ts < oldest.ts) oldest = { id: m.key.id, fromMe: !!m.key.fromMe, ts };
       if (ts && ts < until) continue;
       const job = take(m, false, ctx);
-      if (job) await job; // one download at a time: gentle on the 1 GB server and on his phone
+      // one download at a time (gentle on the 1 GB server and his phone), at most 3 min each: 12 Dec a re-upload the
+      // phone never answered held the whole backfill for 25 min
+      if (job) await Promise.race([job, sleep(180_000).then(() => { ctx.fail({ id: m.key.id }, new Error('timeout 3 min')); bfLog.push({ ev: 'timeout', id: m.key.id.slice(0, 8) }); })]);
+      if (Date.now() - (st.savedAt || 0) > 60_000) { st.savedAt = Date.now(); await bfSave(st); }
       data.known.add(`msg:${chat}:${m.key.id}`);
     }
     await safeFlush().catch(() => {});

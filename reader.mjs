@@ -140,8 +140,10 @@ function withLists() {
   return out;
 }
 const pending = new Map();
+let keep = new Set(); // the school chats (Claude's list): the backfill and the hourly sweep cover these
+const MEDIA_TYPES = new Set(['image', 'audio', 'document', 'video']);
 const TYPES = { conversation: 'text', extendedTextMessage: 'text', imageMessage: 'image', videoMessage: 'video', documentMessage: 'document', documentWithCaptionMessage: 'document', audioMessage: 'audio', stickerMessage: 'sticker', pollCreationMessage: 'poll', pollCreationMessageV3: 'poll', locationMessage: 'location', contactMessage: 'contact' };
-function take(m, live = false) {
+function take(m, live = false, bf = null) {
   const chat = m.key?.remoteJid;
   if (!chat || chat.endsWith('@broadcast') || chat.endsWith('@newsletter') || !m.message || skip.has(chat)) return;
   if (!isJidGroup(chat) && !m.key.fromMe && m.pushName && !groups[chat]?.name) { groups[chat] = { ...groups[chat], name: m.pushName, kind: 'dm' }; groupsDirty = true; }
@@ -170,11 +172,15 @@ function take(m, live = false) {
   // 10 Dec: a re-pair pours in the WHOLE history of every chat (~55k rows in one go) and that used up the database's
   // free daily limits. Old history is never needed: store only the last 4 days (covers an outage), the rest stays in
   // the encrypted run copy.
-  if (!live && rec.ts < Date.now() / 1000 - 4 * 86400) return;
-  if (live && (rec.type === 'image' || rec.type === 'audio' || rec.type === 'document')) {
-    const job = media(m, rec, key, body).catch(() => pending.set(key, rec)).finally(() => { inMedia.delete(job); soon(); }); // saved once the photo/voice note is handled
+  if (!bf && !live && rec.ts < Date.now() / 1000 - 4 * 86400) return;
+  // 12 Dec (his words: Claude must be able to see every photo ever): photos/files/voice notes of live messages, and of
+  // old ones through the backfill/sweep below (an expired file is asked again from his phone: reuploadRequest).
+  const wantMedia = MEDIA_TYPES.has(rec.type) && (bf ? !bf.have.has('media:' + key.slice(4)) : live);
+  if (bf && !wantMedia && bf.known.has(key)) return; // the backfill re-saves only what is missing
+  if (wantMedia) {
+    const job = media(m, rec, key, body).then(() => bf?.ok(rec), (e) => { bf?.fail(rec, e); pending.set(key, rec); }).finally(() => { inMedia.delete(job); soon(); }); // saved once the photo/voice note is handled
     inMedia.add(job);
-    return;
+    return job;
   }
   pending.set(key, rec);
   if (live) soon();
@@ -235,22 +241,34 @@ async function transcribe(buf) {
   await w.ready;
   return new Promise((ok) => { const t = setTimeout(() => ok(''), 180_000); waiting.set(path, (j) => { clearTimeout(t); ok(j.text || ''); }); w.p.stdin.write(path + '\n'); });
 }
+const PART = 1_400_000; // base64 chars per stored part (the database takes items up to 1.9 MB)
+const MAX_FILE = 40_000_000;
 async function media(m, rec, key, body) {
-  const buf = await downloadMediaMessage(m, 'buffer', {});
+  // reuploadRequest: when the file's link on WhatsApp's servers expired (old messages), his phone uploads it again.
+  const buf = await downloadMediaMessage(m, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: (x) => curSock.updateMediaMessage(x) });
   if (rec.type === 'audio') {
     rec.transcript = await transcribe(buf).catch(() => '');
     if (!rec.transcript) rec.transcribeFailed = true; // the server still judges it (who sent it, the chat around it)
+    if (buf.length <= 1_000_000) { pending.set('media:' + key.slice(4), { mime: body.mimetype || '', name: '', b64: buf.toString('base64') }); rec.media = 'media:' + key.slice(4); } else rec.mediaTooBig = buf.length;
   } else {
     // His rule 12 Dec 18:14: files too ("everything it can sensibly see"): the text of a PDF / Word / PowerPoint goes
     // with the message so the server judges what the file says, not only its name.
     if (rec.type === 'document' && !/^image\//.test(body.mimetype || '')) rec.docText = await docText(buf, rec.fileName).catch(() => '') || undefined;
+    const mk = 'media:' + key.slice(4);
     if (buf.length <= 1_000_000) {
-      pending.set('media:' + key.slice(4), { mime: body.mimetype || '', name: rec.fileName || '', b64: buf.toString('base64') });
-      rec.media = 'media:' + key.slice(4);
+      pending.set(mk, { mime: body.mimetype || '', name: rec.fileName || '', b64: buf.toString('base64') });
+      rec.media = mk;
+    } else if (buf.length <= MAX_FILE) {
+      // 12 Dec: bigger files (teacher PDFs, videos) were kept only in the encrypted run copy, which the server doesn't
+      // make, so they were lost. Now they are stored whole, in parts: mk = {mime, name, size, parts}, mk.p0, mk.p1, ...
+      const b64 = buf.toString('base64'), n = Math.ceil(b64.length / PART);
+      for (let i = 0; i < n; i++) pending.set(`${mk}.p${i}`, { part: i, b64: b64.slice(i * PART, (i + 1) * PART) });
+      pending.set(mk, { mime: body.mimetype || '', name: rec.fileName || '', size: buf.length, parts: n });
+      rec.media = mk;
     } else rec.mediaTooBig = buf.length;
     // Every photo/file also goes whole into the encrypted copy, whatever its size (5 Dec: the teacher's
     // 'ריכוז בגרויות' PDF, over the database's 1 MB, was lost).
-    if (buf.length <= 40_000_000 && !skip.has(rec.chat)) { copyMedia.push({ key: 'media:' + key.slice(4), mime: body.mimetype || '', name: rec.fileName || '', b64: buf.toString('base64') }); copyDirty = true; }
+    if (!SERVER && buf.length <= 40_000_000 && !skip.has(rec.chat)) { copyMedia.push({ key: 'media:' + key.slice(4), mime: body.mimetype || '', name: rec.fileName || '', b64: buf.toString('base64') }); copyDirty = true; }
   }
   keepCopy(rec); // again, now with the transcript / media key (the later copy wins when read)
   pending.set(key, rec);
@@ -296,6 +314,134 @@ async function status(extra) {
   await put([{ k: 'status', v: seal({ at: new Date().toISOString(), mode: MODE, chain: process.env.CHAIN === '1', savedThisRun: saved, ...extra }) }]).catch(() => {});
 }
 
+// ---------- backfill: every old school photo/file (his words 12 Dec: "Claude should see every photo ever") ----------
+// Claude writes the job 'backfill' = { since: <unix s>, order?: [chat], targets?: [{ chat, id }] }. Then the server reader,
+// in every run until the job is done: (1) gets each target first (priority files), (2) walks every school chat back,
+// 50 messages a page, until 'since': it asks his phone for that history (fetchMessageHistory) and downloads every
+// photo / file / voice note that has no stored copy (an expired one is uploaded again by the phone). Messages missing
+// from the database are saved too. Progress lives in 'backfill-status', so a restart goes on where it stopped.
+// Every run also sweeps the last 4 days of every school chat for a photo/file that was missed (never miss one again).
+let bfStarted = false, bfWait = null;
+const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+function bfFeed(m) {
+  const w = bfWait;
+  if (!w || m.key?.remoteJid !== w.chat || (Number(m.messageTimestamp) || 0) > w.beforeTs) return false;
+  w.got.push(m); w.bump();
+  return true;
+}
+function askPage(chat, anchor, count = 50) {
+  return new Promise((ok) => {
+    const w = { chat, beforeTs: anchor.ts, got: [], timer: null };
+    const done = () => { if (bfWait === w) bfWait = null; clearTimeout(w.timer); ok(w.got); };
+    w.bump = () => { clearTimeout(w.timer); w.timer = setTimeout(done, 10_000); }; // the phone's answer can come in a few parts
+    bfWait = w;
+    w.timer = setTimeout(done, 90_000);
+    curSock.fetchMessageHistory(count, { remoteJid: chat, id: anchor.id, fromMe: !!anchor.fromMe }, anchor.ts * 1000)
+      .catch((e) => { console.log('backfill ask failed: ' + e.message); done(); });
+  });
+}
+async function bfLoad(chat, st) {
+  const msgs = (await list(`msg:${chat}:`).catch(() => [])).map((r) => { try { return open(r.v); } catch { return null; } }).filter(Boolean);
+  const known = new Set(msgs.map((x) => `msg:${chat}:${x.id}`));
+  const have = new Set((await list(`media:${chat}:`).catch(() => [])).map((r) => r.k));
+  for (const [id, n] of Object.entries(st.failed || {})) if (n >= 3 && id.startsWith(chat + ':')) have.add('media:' + id); // gave up on it
+  for (const x of msgs) if (x.mediaTooBig) have.add(`media:${chat}:${x.id}`); // over 40 MB: only its name is kept
+  msgs.sort((x, y) => y.ts - x.ts);
+  return { msgs, known, have };
+}
+async function bfPages(chat, anchor, until, st, data, stopWhen = () => false, count = 50) {
+  const ctx = {
+    have: data.have, known: data.known,
+    ok: (rec) => { data.have.add(`media:${chat}:${rec.id}`); st.got = (st.got || 0) + 1; delete (st.failed || {})[`${chat}:${rec.id}`]; },
+    fail: (rec, e) => { st.failed ??= {}; const k = `${chat}:${rec.id}`; st.failed[k] = (st.failed[k] || 0) + 1; st.lastError = String(e?.message || e).slice(0, 120); },
+  };
+  let pages = 0, empty = 0;
+  while (!stop && pages < 300) {
+    const got = await askPage(chat, anchor, count);
+    if (!got.length) { if (++empty >= 2) return pages ? 'start' : 'silent'; await sleep(20_000); continue; }
+    empty = 0; pages++; st.pages = (st.pages || 0) + 1;
+    let oldest = anchor;
+    for (const m of got) {
+      const ts = Number(m.messageTimestamp) || 0;
+      if (ts && ts < oldest.ts) oldest = { id: m.key.id, fromMe: !!m.key.fromMe, ts };
+      if (ts && ts < until) continue;
+      const job = take(m, false, ctx);
+      if (job) await job; // one download at a time: gentle on the 1 GB server and on his phone
+      data.known.add(`msg:${chat}:${m.key.id}`);
+    }
+    await safeFlush().catch(() => {});
+    if (oldest === anchor) return 'start';
+    anchor = oldest;
+    (st.chats[chat] ??= {}).cursor = anchor;
+    await bfSave(st);
+    if (anchor.ts < until || stopWhen()) return 'done';
+    await sleep(3000);
+  }
+  return stop ? 'stopped' : 'done';
+}
+async function bfSave(st) { st.at = new Date().toISOString(); await put([{ k: 'backfill-status', v: seal(st) }]).catch(() => {}); }
+async function backfill() {
+  let job = null, st = { chats: {} };
+  for (const r of await list('backfill').catch(() => [])) { if (r.k === 'backfill') job = open(r.v); if (r.k === 'backfill-status') st = { chats: {}, ...open(r.v) }; }
+  const chats = [...new Set([...(job?.order || []), ...keep])].filter((c) => keep.has(c));
+  await sweep(chats, st);
+  if (job && st.jobAt !== (job.at || '')) st = { chats: {}, jobAt: job.at || '', failed: st.failed || {} }; // a new job starts fresh
+  if (job && !st.done) await bfJob(job, chats, st);
+  // (4) from now on, every hour: the sweep (a photo/file that came while the reader was away is fetched within the hour)
+  while (!stop) { await sleep(60 * 60_000); if (!stop) await sweep(chats, st); }
+}
+async function sweep(chats, st) {
+  // (1) the last 4 days of every school chat
+  const recent = Math.floor(Date.now() / 1000) - 4 * 86400;
+  for (const chat of chats) {
+    if (stop) return;
+    const data = await bfLoad(chat, st);
+    const miss = () => data.msgs.filter((x) => x.ts >= recent && MEDIA_TYPES.has(x.type) && !data.have.has(`media:${chat}:${x.id}`));
+    if (!data.msgs.length || !miss().length) continue;
+    const top = data.msgs[0];
+    console.log(`sweep: ${miss().length} missed file(s) in a school chat`);
+    await bfPages(chat, { id: top.id, fromMe: !!top.fromMe, ts: top.ts + 1 }, recent, st, data, () => !miss().length);
+  }
+  st.sweptAt = new Date().toISOString();
+  await bfSave(st);
+}
+async function bfJob(job, chats, st) {
+  // (2) priority targets: ask for the few messages just before the message that came after each target
+  for (const t of job.targets || []) {
+    if (stop) return;
+    const data = await bfLoad(t.chat, st);
+    if (data.have.has(`media:${t.chat}:${t.id}`)) continue;
+    const i = data.msgs.findIndex((x) => x.id === t.id);
+    const after = i > 0 ? data.msgs[i - 1] : data.msgs[0];
+    if (!after) continue;
+    const tgtTs = i >= 0 ? data.msgs[i].ts : 0;
+    await bfPages(t.chat, { id: after.id, fromMe: !!after.fromMe, ts: after.ts }, tgtTs, st, data, () => data.have.has(`media:${t.chat}:${t.id}`), 20);
+    console.log('backfill target ' + (data.have.has(`media:${t.chat}:${t.id}`) ? 'saved' : 'not saved yet'));
+  }
+  // (3) the whole walk, chat by chat
+  let tries = 0;
+  const queue = [...chats];
+  for (const chat of queue) {
+    if (stop) return;
+    const c = (st.chats[chat] ??= {});
+    if (c.done) continue;
+    const data = await bfLoad(chat, st);
+    const top = data.msgs[0];
+    if (!top) { c.done = 'no messages'; continue; }
+    const from = c.cursor || { id: top.id, fromMe: !!top.fromMe, ts: top.ts + 1 };
+    const r = await bfPages(chat, from, job.since || 0, st, data);
+    if (r === 'silent') {
+      // the phone didn't answer (asleep / offline): try again later in this run, then in the next run
+      st.note = 'phone did not answer ' + new Date().toISOString(); await bfSave(st);
+      if (++tries > 6) return;
+      await sleep(20 * 60_000); queue.push(chat); continue;
+    }
+    if (r !== 'stopped') { c.done = r; await bfSave(st); }
+  }
+  if (chats.every((ch) => st.chats[ch]?.done)) { st.done = true; console.log('backfill done'); }
+  await bfSave(st);
+}
+
 // ---------- pairing code -> commit status (only Claude reads it; the code is useless to anyone else) ----------
 async function postCode(code) {
   if (SERVER) { await put([{ k: 'pairing', v: seal({ code, at: new Date().toISOString() }) }]).catch(() => {}); console.log('Pairing code saved for Claude'); return; }
@@ -320,7 +466,7 @@ if (MODE === 'pair') { rmSync(DIR, { recursive: true, force: true }); mkdirSync(
 if (localOk) storedChunks = (await list('state:').catch(() => [])).length; // so the backup save replaces the old chunks
 
 if (MODE === 'run') {
-  for (const r of await list('school').catch(() => [])) if (r.k === 'school') skip = new Set(open(r.v).skip || []);
+  for (const r of await list('school').catch(() => [])) if (r.k === 'school') { skip = new Set(open(r.v).skip || []); keep = new Set(open(r.v).keep || []); }
   for (const r of await list('labels').catch(() => [])) if (r.k === 'labels') { Object.assign(labels, open(r.v)); hadLabels = true; }
   for (const r of await list('people').catch(() => [])) if (r.k === 'people') Object.assign(people, open(r.v));
   for (const r of await list('groups').catch(() => [])) if (r.k === 'groups') for (const [jid, c] of Object.entries(open(r.v))) { const { lists, ...rest } = c; groups[jid] = rest; }
@@ -354,8 +500,9 @@ async function refetchFile(m, sock) {
   } catch (e) { rfDone = false; console.log('Refetch download failed: ' + e.message); }
 }
 
+let curSock = null;
 function connect() {
-  const sock = makeWASocket({
+  const sock = curSock = makeWASocket({
     auth: state,
     ...(version ? { version } : {}),
     logger: pino({ level: MODE === 'pair' ? 'warn' : 'silent' }), // pairing runs only while the repo is private
@@ -401,6 +548,7 @@ function connect() {
         await sock.fetchMessageHistory(15, { remoteJid: rfChat, id: rfAnchor, fromMe: false }, Number(rfTs)).then(() => console.log('Refetch: asked the phone')).catch((e) => console.log('Refetch ask failed: ' + e.message));
       }
       await status({ linked: true, chats: Object.keys(groups).length, lists: Object.values(labels).filter((l) => !l.deleted).map((l) => l.name) });
+      if (SERVER && MODE === 'run' && !bfStarted) { bfStarted = true; setTimeout(() => backfill().catch((e) => console.log('backfill stopped: ' + e.message)), 30_000); }
     }
     if (u.connection === 'close') {
       const code = u.lastDisconnect?.error?.output?.statusCode;
@@ -424,9 +572,9 @@ function connect() {
   sock.ev.on('messaging-history.set', ({ chats, contacts, messages }) => {
     contactNames(contacts || []);
     for (const c of chats || []) if (c.id && c.name && !groups[c.id]?.name) { groups[c.id] = { ...groups[c.id], name: c.name, kind: isJidGroup(c.id) ? 'group' : 'dm' }; groupsDirty = true; }
-    for (const m of messages || []) { take(m); if (rfTarget) refetchFile(m, sock); }
+    for (const m of messages || []) { if (!bfFeed(m)) take(m); if (rfTarget) refetchFile(m, sock); }
   });
-  sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of messages) { take(m, type === 'notify'); if (rfTarget) refetchFile(m, sock); } });
+  sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of messages) { if (type === 'notify' || !bfFeed(m)) take(m, type === 'notify'); if (rfTarget) refetchFile(m, sock); } });
   return sock;
 }
 let sock = connect();

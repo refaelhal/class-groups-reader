@@ -322,7 +322,7 @@ async function flush() {
   if (pending.size) { await new Promise((ok) => setTimeout(ok, 1500)); await flush(); } // gentle on the free database
 }
 async function status(extra) {
-  await put([{ k: 'status', v: seal({ at: new Date().toISOString(), mode: MODE, chain: process.env.CHAIN === '1', savedThisRun: saved, ...extra }) }]).catch(() => {});
+  await put([{ k: 'status', v: seal({ at: new Date().toISOString(), mode: MODE, chain: process.env.CHAIN === '1', server: SERVER, savedThisRun: saved, ...extra }) }]).catch(() => {});
 }
 
 // ---------- backfill: every old school photo/file (his words 12 Dec: "Claude should see every photo ever") ----------
@@ -531,6 +531,10 @@ const started = Date.now();
 const { version } = await fetchLatestWaWebVersion({}).catch(() => ({ version: undefined }));
 console.log('WhatsApp Web version: ' + (version ? version.join('.') : 'default'));
 let stop = false, loggedOut = false, everOpen = false, codeAsked = 0;
+// Heartbeat (audit 13 Dec): on the server the status was written only at connect and at run end, so a reader that
+// stayed up but lost WhatsApp looked fine for hours. While connected it now refreshes status every 5 min; the app's
+// guard calls the reader stopped when a server status is over 20 min old.
+let isOpen = false, lastBeat = Date.now();
 // REFETCH='chat|anchorId|anchorTsMs|targetId' (one run only): asks the phone for the messages just before anchorId,
 // then downloads targetId's file again (WhatsApp re-uploads it if the old link expired) into the encrypted copy.
 // 6 Dec: the teacher's 'ריכוז בגרויות' PDF came before files over 1 MB were kept.
@@ -573,7 +577,7 @@ function connect() {
       await postCode(code.match(/.{1,4}/g).join('-'));
     }
     if (u.connection === 'open') {
-      everOpen = true;
+      everOpen = true; isOpen = true; lastBeat = Date.now();
       console.log('Connected');
       try {
         const all = await sock.groupFetchAllParticipating();
@@ -602,6 +606,7 @@ function connect() {
     if (u.connection === 'close') {
       const code = u.lastDisconnect?.error?.output?.statusCode;
       console.log('Closed: ' + code);
+      isOpen = false;
       if (code === DisconnectReason.loggedOut) { loggedOut = true; stop = true; return; }
       if (!stop) setTimeout(connect, 3000);
     }
@@ -632,6 +637,10 @@ let sock = connect();
 const deadline = started + (MODE === 'pair' ? 25 * 60_000 : RUN_MS); // pairing stays on longer so the whole history arrives
 while (!stop && Date.now() < deadline) {
   await new Promise((ok) => setTimeout(ok, 20_000));
+  if (SERVER && MODE === 'run' && isOpen && Date.now() - lastBeat > 5 * 60_000) {
+    lastBeat = Date.now();
+    await status({ linked: true, chats: Object.keys(groups).length, lists: Object.values(labels).filter((l) => !l.deleted).map((l) => l.name) });
+  }
   writeCopy();
   await safeFlush().catch((e) => console.log('save messages failed: ' + e.message));
   if (everOpen && Date.now() - lastStateSave > 120_000) { lastStateSave = Date.now(); await saveState().catch((e) => console.log('save session failed: ' + e.message)); }

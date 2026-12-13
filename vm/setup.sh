@@ -35,7 +35,7 @@ RestartSec=60
 [Install]
 WantedBy=multi-user.target
 U
-# Self-update once a day (new fixes in this repo arrive without anyone logging in)
+# Self-update every 10 minutes: git pull; only if main changed -> npm ci + restart (new fixes go live by themselves)
 cat > /etc/systemd/system/wa-reader-update.service <<'U'
 [Unit]
 Description=Update the WhatsApp reader from GitHub
@@ -45,10 +45,10 @@ ExecStart=/bin/bash -c 'cd /opt/wa-reader && old=$(git rev-parse HEAD) && runuse
 U
 cat > /etc/systemd/system/wa-reader-update.timer <<'U'
 [Unit]
-Description=Daily update of the WhatsApp reader
+Description=Update the WhatsApp reader every 10 minutes (his rule 13 Dec 13:47: a merged fix goes live by itself, no restart card)
 [Timer]
-OnCalendar=*-*-* 03:30:00
-RandomizedDelaySec=600
+OnBootSec=5min
+OnUnitActiveSec=10min
 Persistent=true
 [Install]
 WantedBy=timers.target

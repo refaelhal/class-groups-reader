@@ -6,7 +6,7 @@ name: Auto-merge Claude PRs
 # THE CONTRACT: a PR from a claude/* branch of THIS repo into main is merged (squash) the moment it is
 # not a draft. Draft = not ready yet. Label "hold" = never auto-merge. Claude runs the tests + look guard
 # BEFORE marking the PR ready (gh api -X POST repos/{owner}/{repo}/pulls/N/ccr/ready_for_review).
-# After the merge the Oracle VM reader picks main up at its 03:30 self-update.
+# After the merge the claude/* branch is deleted (delete-merged-branches.yml sweeps the rest). The Oracle VM reader picks main up at its 03:30 self-update.
 # A PR that changes .github/workflows/ may be refused to the Actions token: it then gets a comment and needs
 # one manual merge.
 # Cost: none (public repo: Actions minutes are free).
@@ -57,3 +57,10 @@ jobs:
           ---
           _Auto-merge workflow_" > /dev/null
           exit 1
+      - name: Delete the merged branch (only if nothing newer was pushed to it)
+        if: steps.m.outputs.merged == '1'
+        env:
+          b: ${{ github.event.pull_request.head.ref }}
+        run: |
+          now=$(gh api "repos/$REPO/git/ref/heads/$b" --jq .object.sha 2>/dev/null || true)
+          if [ "$now" = "$SHA" ]; then gh api -X DELETE "repos/$REPO/git/refs/heads/$b" && echo "deleted $b"; else echo "kept $b"; fi

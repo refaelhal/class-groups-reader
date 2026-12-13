@@ -1,0 +1,64 @@
+name: Delete merged Claude branches
+
+# His ask 13 Dec 17:24 ("תסיים הכל בעצמך"): old claude/* branches go away by themselves, no tap.
+# A claude/* branch is deleted only when nothing on it is lost:
+#   its tip is already inside main, OR its tip is exactly the head of a PR that was merged (squash merges).
+# A branch with newer commits after its merge, or with an open PR, is kept. Never touches main / wip/app.
+# Runs: after a PR closes (merged by hand), daily sweep, and on demand. auto-merge.yml also deletes the
+# branch of each PR it merges (a merge by the Actions token does not fire the "closed" trigger here).
+# Cost: a few seconds a day of the 2,000 free Actions minutes.
+
+on:
+  pull_request:
+    types: [closed]
+  schedule:
+    - cron: '17 1 * * *' # 03:17 Israel (winter)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: delete-merged-branches
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.merged == true && startsWith(github.event.pull_request.head.ref, 'claude/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      OWNER: ${{ github.repository_owner }}
+      ONLY: ${{ github.event.pull_request.head.ref }}
+    steps:
+      - name: Delete claude/* branches that are fully merged
+        run: |
+          set -u
+          if [ -n "$ONLY" ]; then branches="$ONLY"; else
+            branches=""; page=1
+            while :; do
+              b=$(gh api "repos/$REPO/branches?per_page=100&page=$page" --jq '.[].name')
+              [ -z "$b" ] && break
+              branches="$branches"$'\n'"$b"; page=$((page+1))
+            done
+          fi
+          deleted=0; kept=0
+          for b in $(echo "$branches" | grep '^claude/' || true); do
+            sha=$(gh api "repos/$REPO/git/ref/heads/$b" --jq .object.sha 2>/dev/null) || continue
+            open=$(gh api "repos/$REPO/pulls?state=open&head=$OWNER:$b" --jq length)
+            if [ "$open" != 0 ]; then echo "keep $b (open PR)"; kept=$((kept+1)); continue; fi
+            ahead=$(gh api "repos/$REPO/compare/main...$sha" --jq .ahead_by 2>/dev/null || echo x)
+            merged=$(gh api "repos/$REPO/pulls?state=closed&head=$OWNER:$b&per_page=100" \
+              --jq "[.[] | select(.merged_at != null and .head.sha == \"$sha\")] | length")
+            if [ "$ahead" = 0 ] || [ "$merged" != 0 ]; then
+              gh api -X DELETE "repos/$REPO/git/refs/heads/$b" && { echo "deleted $b"; deleted=$((deleted+1)); }
+            else
+              echo "keep $b (ahead=$ahead, not merged)"; kept=$((kept+1))
+            fi
+          done
+          echo "### Deleted $deleted, kept $kept" >> "$GITHUB_STEP_SUMMARY"

@@ -36,6 +36,25 @@ if (SUPERVISOR) {
   // The always-on server also holds the app's main database (dbserver.mjs, his choice 10 Dec: no daily limit). This
   // process stays up for it (and its tunnel keeps one address); the WhatsApp reader runs as a child that is restarted
   // whenever it ends (every RUN_MINUTES, after a disconnect, or while not linked yet).
+  // FAST CALENDAR CHECK (his rule 13 Dec 21:04 "every change 100% instant"): iCloud has no push for outside code, so
+  // this always-on server pokes the app every 20 s, 07:00-22:00 Israel; the app does one cheap getctag check and wakes
+  // Claude only on a real change (the app's every-minute cron stays as the net). Errors back off up to 5 min.
+  const tickKey = (process.env.APP_KEY || '').trim();
+  if (tickKey) {
+    let wait = 20_000;
+    const ilHour = () => Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jerusalem', hour: '2-digit', hourCycle: 'h23' }).format(new Date()));
+    const tick = async () => {
+      const h = ilHour();
+      if (h >= 7 && h < 22) {
+        try {
+          const r = await fetch(BASE + '/api/tick', { method: 'POST', headers: { authorization: 'Bearer ' + tickKey }, signal: AbortSignal.timeout(25_000) });
+          wait = r.ok ? 20_000 : Math.min(wait * 2, 300_000);
+        } catch { wait = Math.min(wait * 2, 300_000); }
+      } else wait = 60_000;
+      setTimeout(tick, wait).unref();
+    };
+    setTimeout(tick, 30_000).unref();
+  }
   const { startDbServer } = await import('./dbserver.mjs');
   try { startDbServer({ appKey: (process.env.APP_KEY || '').trim(), appUrl: BASE, file: process.env.DB_FILE || '/home/wa/app.sqlite' }); }
   catch (e) { console.log('[db] failed to start: ' + e.message); }

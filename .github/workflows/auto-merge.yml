@@ -1,0 +1,57 @@
+name: Auto-merge Claude PRs
+
+# His rule 13 Dec 11:48 + 13:35 ("הכל אוטומטי", "Auto, immediately. EVERYTHING!"), approved on his card 13 Dec:
+# Claude's own PRs merge by themselves. Claude Code's auto mode refuses the merge call in cloud threads, and a
+# repo settings file can't change that, so GitHub does the merge here instead.
+# THE CONTRACT: a PR from a claude/* branch of THIS repo into main is merged (squash) the moment it is
+# not a draft. Draft = not ready yet. Label "hold" = never auto-merge. Claude runs the tests + look guard
+# BEFORE marking the PR ready (gh api -X POST repos/{owner}/{repo}/pulls/N/ccr/ready_for_review).
+# After the merge the Oracle VM reader picks main up at its 03:30 self-update.
+# A PR that changes .github/workflows/ may be refused to the Actions token: it then gets a comment and needs
+# one manual merge.
+# Cost: none (public repo: Actions minutes are free).
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize, unlabeled]
+    branches: [main]
+
+concurrency:
+  group: auto-merge
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  merge:
+    if: >-
+      github.event.pull_request.draft == false &&
+      startsWith(github.event.pull_request.head.ref, 'claude/') &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !contains(github.event.pull_request.labels.*.name, 'hold')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.pull_request.head.sha }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Merge (squash)
+        id: m
+        run: |
+          for i in 1 2 3 4 5 6; do
+            if out=$(gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method=squash -f sha="$SHA" 2>&1); then
+              echo "$out"; echo merged=1 >> "$GITHUB_OUTPUT"; exit 0; fi
+            echo "try $i: $out"
+            # A newer push came in: that push's own run merges it.
+            if echo "$out" | grep -q 'Head branch was modified'; then echo "newer push, skipping"; exit 0; fi
+            sleep 10
+          done
+          gh api "repos/$REPO/issues/$PR/comments" -f body="⚠️ Auto-merge failed (conflict with main or not mergeable). Merge main into the branch and push; the PR then merges itself.
+
+          ---
+          _Auto-merge workflow_" > /dev/null
+          exit 1

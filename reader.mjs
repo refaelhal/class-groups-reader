@@ -391,8 +391,11 @@ async function bfPages(chat, anchor, until, st, data, stopWhen = () => false, co
       if (ts && ts < until) continue;
       const job = take(m, false, ctx);
       // one download at a time (gentle on the 1 GB server and his phone), at most 3 min each: 12 Dec a re-upload the
-      // phone never answered held the whole backfill for 25 min
-      if (job) await Promise.race([job, sleep(180_000).then(() => { ctx.fail({ id: m.key.id }, new Error('timeout 3 min')); bfLog.push({ ev: 'timeout', id: m.key.id.slice(0, 8) }); })]);
+      // phone never answered held the whole backfill for 25 min. 13 Dec: a teacher's textbook PDF ("מכניקה ניוטונית
+      // כרך א") failed twice on the 3 min limit (big file, slow phone re-upload), so documents and videos get 15 min.
+      const big = !!(m.message?.documentMessage || m.message?.documentWithCaptionMessage || m.message?.videoMessage);
+      const limit = big ? 900_000 : 180_000;
+      if (job) await Promise.race([job, sleep(limit).then(() => { ctx.fail({ id: m.key.id }, new Error(`timeout ${limit / 60_000} min`)); bfLog.push({ ev: 'timeout', id: m.key.id.slice(0, 8) }); })]);
       if (Date.now() - (st.savedAt || 0) > 60_000) { st.savedAt = Date.now(); await bfSave(st); }
       data.known.add(`msg:${chat}:${m.key.id}`);
     }

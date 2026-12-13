@@ -46,6 +46,8 @@ jobs:
             if out=$(gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method=squash -f sha="$SHA" 2>&1); then
               echo "$out"; echo merged=1 >> "$GITHUB_OUTPUT"; exit 0; fi
             echo "try $i: $out"
+            # Already merged (by hand or by an earlier run): nothing to do.
+            if [ "$(gh api "repos/$REPO/pulls/$PR" --jq .merged)" = true ]; then echo "already merged"; exit 0; fi
             # A newer push came in: that push's own run merges it.
             if echo "$out" | grep -q 'Head branch was modified'; then echo "newer push, skipping"; exit 0; fi
             sleep 10

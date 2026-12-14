@@ -9,14 +9,14 @@
 //
 // MODE=pair  PHONE=972...  -> asks WhatsApp for an 8-letter pairing code and posts it as this commit's status
 // MODE=run                 -> stays connected for RUN_MINUTES, saving new group messages every 20 s
-import makeWASocket, { Browsers, DisconnectReason, useMultiFileAuthState, isJidGroup, fetchLatestWaWebVersion, downloadMediaMessage } from '@whiskeysockets/baileys';
+import makeWASocket, { Browsers, DisconnectReason, useMultiFileAuthState, isJidGroup, fetchLatestWaWebVersion, downloadMediaMessage, decryptPollVote, jidNormalizedUser } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { gzipSync } from 'node:zlib';
 import { execSync, spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { mkdirSync, rmSync, readdirSync, readFileSync } from 'node:fs';
-import { randomBytes, createCipheriv, publicEncrypt, constants as cryptoC } from 'node:crypto';
+import { randomBytes, createCipheriv, publicEncrypt, createHash, constants as cryptoC } from 'node:crypto';
 
 const BASE = process.env.APP_URL || 'https://school-tracker-efi.pages.dev';
 const MODE = process.env.MODE || 'run';
@@ -162,7 +162,36 @@ function withLists() {
 const pending = new Map();
 let keep = new Set(); // the school chats (Claude's list): the backfill and the hourly sweep cover these
 const MEDIA_TYPES = new Set(['image', 'audio', 'document', 'video']);
-const TYPES = { conversation: 'text', extendedTextMessage: 'text', imageMessage: 'image', videoMessage: 'video', documentMessage: 'document', documentWithCaptionMessage: 'document', audioMessage: 'audio', stickerMessage: 'sticker', pollCreationMessage: 'poll', pollCreationMessageV3: 'poll', locationMessage: 'location', contactMessage: 'contact' };
+const TYPES = { conversation: 'text', extendedTextMessage: 'text', imageMessage: 'image', videoMessage: 'video', documentMessage: 'document', documentWithCaptionMessage: 'document', audioMessage: 'audio', stickerMessage: 'sticker', pollCreationMessage: 'poll', pollCreationMessageV2: 'poll', pollCreationMessageV3: 'poll', locationMessage: 'location', contactMessage: 'contact' };
+// HIS OWN POLL VOTES (his 14 Dec 15:02 "next time detect it yourself"): a vote is encrypted with the poll's secret, so
+// every poll's secret + options are kept on disk (14 days) and his own vote is decrypted into a normal 'vote' message
+// ("הצבעתי: <option>"). Only HIS votes are read; other people's votes are skipped.
+const POLLS_FILE = DIR + '/polls.json';
+let polls = {};
+try { polls = JSON.parse(readFileSync(POLLS_FILE, 'utf8')); } catch {}
+function savePoll(id, p) {
+  polls[id] = p;
+  const old = Date.now() / 1000 - 14 * 86400;
+  for (const [k, v] of Object.entries(polls)) if ((v.ts || 0) < old) delete polls[k];
+  try { mkdirSync(DIR, { recursive: true }); writeFileSync(POLLS_FILE, JSON.stringify(polls)); } catch {}
+}
+function myVote(m, upd) {
+  const pk = upd.pollCreationMessageKey || {};
+  const p = polls[pk.id];
+  if (!p || !p.secret || !upd.vote?.encPayload) return null;
+  const me = curSock?.user || {};
+  const voters = [...new Set([me.id, me.lid, m.key.participant, m.key.participantAlt].filter(Boolean).map((j) => jidNormalizedUser(j)))];
+  const creators = [...new Set([...(p.creators || []), pk.participant, ...(pk.fromMe ? voters : [])].filter(Boolean).map((j) => jidNormalizedUser(j)))];
+  const pollEncKey = Buffer.from(p.secret, 'base64');
+  for (const c of creators) for (const v of voters) {
+    try {
+      const vote = decryptPollVote(upd.vote, { pollEncKey, pollCreatorJid: c, pollMsgId: pk.id, voterJid: v });
+      const byHash = Object.fromEntries((p.options || []).map((o) => [createHash('sha256').update(Buffer.from(o)).digest('hex'), o]));
+      return { poll: p, chosen: (vote.selectedOptions || []).map((h) => byHash[Buffer.from(h).toString('hex')] || '?') };
+    } catch {}
+  }
+  return null;
+}
 function take(m, live = false, bf = null) {
   const chat = m.key?.remoteJid;
   if (!chat || chat.endsWith('@broadcast') || chat.endsWith('@newsletter') || !m.message || skip.has(chat)) return;
@@ -176,6 +205,17 @@ function take(m, live = false, bf = null) {
   if (msg.viewOnceMessage) msg = msg.viewOnceMessage.message;
   if (msg.documentWithCaptionMessage) msg = { documentMessage: msg.documentWithCaptionMessage.message?.documentMessage };
   if (msg.editedMessage) msg = msg.editedMessage.message?.protocolMessage?.editedMessage ?? msg;
+  if (msg.pollUpdateMessage) {
+    if (!m.key.fromMe) return;
+    const v = myVote(m, msg.pollUpdateMessage);
+    if (!v) return;
+    const rec = { id: m.key.id, chat, chatName: groups[chat]?.name || '', from: '', author: '', fromMe: true, ts: Number(m.messageTimestamp) || Math.floor(Date.now() / 1000), type: 'vote',
+      text: v.chosen.length ? 'הצבעתי: ' + v.chosen.join(' / ') : 'ביטלתי את ההצבעה', fileName: '', quoted: v.poll.title || '', poll: v.poll.options };
+    keepCopy(rec);
+    pending.set(`msg:${chat}:${m.key.id}`, rec);
+    if (live) soon();
+    return;
+  }
   const kind = Object.keys(msg).find((k) => TYPES[k]);
   if (!kind) return;
   const body = msg[kind] ?? {};
@@ -188,6 +228,8 @@ function take(m, live = false, bf = null) {
     fileName: body.fileName || '', quoted, poll: kind.startsWith('poll') ? (body.options || []).map((o) => o.optionName) : undefined,
   };
   const key = `msg:${chat}:${m.key.id}`;
+  const secret = m.message?.messageContextInfo?.messageSecret || msg.messageContextInfo?.messageSecret;
+  if (rec.poll && secret && !polls[m.key.id]) savePoll(m.key.id, { chat, ts: rec.ts, title: text, options: rec.poll, secret: Buffer.from(secret).toString('base64'), creators: [author, authorAlt].filter(Boolean) });
   keepCopy(rec);
   // 10 Dec: a re-pair pours in the WHOLE history of every chat (~55k rows in one go) and that used up the database's
   // free daily limits. Old history is never needed: store only the last 4 days (covers an outage), the rest stays in

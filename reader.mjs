@@ -1,5 +1,6 @@
 // Read-only WhatsApp reader for Rafael's class groups. Runs on GitHub Actions as a linked device
-// (like WhatsApp Web). It never sends messages, never marks anything as read and never shows "online".
+// (like WhatsApp Web). It never sends messages and never shows "online". Since 15 Dec (his ask) it marks a school chat
+// as read once Claude handled its item (markReadDone), and tells the app when he read a chat himself (seenChat).
 // It reads every chat (groups and private chats) and WhatsApp Lists (e.g. "Beit Sefer"); Claude decides
 // which chats are school ones and keeps mainly those.
 // What it keeps (the linked-device session and the group messages) goes straight to the school tracker
@@ -228,6 +229,7 @@ function take(m, live = false, bf = null) {
     fileName: body.fileName || '', quoted, poll: kind.startsWith('poll') ? (body.options || []).map((o) => o.optionName) : undefined,
   };
   const key = `msg:${chat}:${m.key.id}`;
+  if (!rec.fromMe) { othersIds.set(m.key.id, chat); if (othersIds.size > 5000) othersIds.delete(othersIds.keys().next().value); }
   const secret = m.message?.messageContextInfo?.messageSecret || msg.messageContextInfo?.messageSecret;
   if (rec.poll && secret && !polls[m.key.id]) savePoll(m.key.id, { chat, ts: rec.ts, title: text, options: rec.poll, secret: Buffer.from(secret).toString('base64'), creators: [author, authorAlt].filter(Boolean) });
   keepCopy(rec);
@@ -253,6 +255,35 @@ let soonTimer = null, flushing = null;
 function soon() {
   if (soonTimer || MODE === 'pair') return;
   soonTimer = setTimeout(() => { soonTimer = null; safeFlush().catch((e) => console.log('save messages failed: ' + e.message)); }, 800);
+}
+// ---------- SEEN + MARK READ (his ask 15 Dec 11:18 Israel: "if I already saw it, remove the alert"; "things from the
+// group, you can mark them as read after they are answered") ----------
+// He read a chat on his phone -> 'seen:<chat>' goes to the app, which removes that chat's alert. Known from: WhatsApp's
+// own "chat marked read" sync, or a read receipt on someone else's message (only his own devices send those to us).
+const othersIds = new Map(); // message id -> chat, for messages NOT from him (last 5,000)
+const seenAt = new Map();
+function seenChat(chat) {
+  if (!chat || MODE !== 'run' || (isJidGroup(chat) && !keep.has(chat))) return;
+  if (Date.now() - (seenAt.get(chat) || 0) < 60_000) return;
+  seenAt.set(chat, Date.now());
+  pending.set('seen:' + chat, { chat, at: Date.now() });
+  soon();
+}
+// The app lists 'markread:<chat>' rows ({ chat, id, author, ts }: the last message it handled there) once Claude has
+// handled or he has answered an item. Marked read on all his devices (WhatsApp's own "mark as read" sync, no blue ticks
+// to the sender), then the row is removed. Everything up to that message counts as read.
+async function markReadDone(sock) {
+  const rows = await list('markread:', 50).catch(() => []);
+  const done = [];
+  for (const r of rows) {
+    try {
+      const v = open(r.v);
+      const key = { remoteJid: v.chat, id: v.id, fromMe: !!v.fromMe, ...(isJidGroup(v.chat) && !v.fromMe ? { participant: v.author } : {}) };
+      await sock.chatModify({ markRead: true, lastMessages: [{ key, messageTimestamp: Number(v.ts) }] }, v.chat);
+      done.push(r.k);
+    } catch (e) { console.log('mark read failed: ' + e.message); if (/Expected|Incomplete|Missing/.test(e.message)) done.push(r.k); }
+  }
+  if (done.length) await put([], done).catch(() => {});
 }
 async function safeFlush() {
   while (flushing) await flushing.catch(() => {});
@@ -599,6 +630,7 @@ let stop = false, loggedOut = false, everOpen = false, codeAsked = 0;
 // stayed up but lost WhatsApp looked fine for hours. While connected it now refreshes status every 5 min; the app's
 // guard calls the reader stopped when a server status is over 20 min old.
 let isOpen = false, lastBeat = Date.now();
+let lastMarkRead = 0;
 // REFETCH='chat|anchorId|anchorTsMs|targetId' (one run only): asks the phone for the messages just before anchorId,
 // then downloads targetId's file again (WhatsApp re-uploads it if the old link expired) into the encrypted copy.
 // 6 Dec: the teacher's 'ריכוז בגרויות' PDF came before files over 1 MB were kept.
@@ -693,6 +725,9 @@ function connect() {
     for (const c of chats || []) if (c.id && c.name && !groups[c.id]?.name) { groups[c.id] = { ...groups[c.id], name: c.name, kind: isJidGroup(c.id) ? 'group' : 'dm' }; groupsDirty = true; }
     for (const m of messages || []) { if (!bfFeed(m)) take(m); if (rfTarget) refetchFile(m, sock); }
   });
+  sock.ev.on('chats.update', (ups) => { for (const c of ups) if (c.unreadCount === 0) seenChat(c.id); });
+  sock.ev.on('messages.update', (ups) => { for (const u of ups) if ((u.update?.status ?? 0) >= 4 && othersIds.has(u.key?.id)) seenChat(othersIds.get(u.key.id)); });
+  sock.ev.on('message-receipt.update', (ups) => { for (const u of ups) if (u.receipt?.readTimestamp && othersIds.has(u.key?.id)) seenChat(othersIds.get(u.key.id)); });
   sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of messages) { if (type === 'notify' || !bfFeed(m)) take(m, type === 'notify'); if (rfTarget) refetchFile(m, sock); } });
   return sock;
 }
@@ -707,6 +742,7 @@ while (!stop && Date.now() < deadline) {
   }
   writeCopy();
   await safeFlush().catch((e) => console.log('save messages failed: ' + e.message));
+  if (SERVER && MODE === 'run' && isOpen && Date.now() - lastMarkRead > 60_000) { lastMarkRead = Date.now(); await markReadDone(curSock).catch((e) => console.log('mark read: ' + e.message)); }
   if (everOpen && Date.now() - lastStateSave > 120_000) { lastStateSave = Date.now(); await saveState().catch((e) => console.log('save session failed: ' + e.message)); }
 }
 stop = true;

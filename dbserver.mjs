@@ -90,6 +90,28 @@ export function startDbServer({ appKey, appUrl, file, publicUrl }) {
   };
   createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/health') { res.end('ok'); return; }
+    // Own AI (his 15 Dec 23:33 "never the 2 a.m. limit again"): the free Oracle A1 server 'school-llm' (10.0.0.50, llama.cpp,
+    // VCN only) answers when Cloudflare's free AI day is used up. Same sealed request/answer as /q.
+    if (req.method === 'POST' && req.url === '/llm') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', async () => {
+        let j;
+        try { j = open(Buffer.concat(chunks).toString('utf8')); } catch { res.statusCode = 403; res.end(); return; }
+        let out;
+        try {
+          const r = await fetch((process.env.LLM_URL || 'http://10.0.0.50:8080') + '/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ messages: j.messages, max_tokens: Math.min(Number(j.max_tokens) || 400, 800), temperature: 0, cache_prompt: true, ...(j.json ? { response_format: { type: 'json_object' } } : {}) }),
+            signal: AbortSignal.timeout(Math.min(Number(j.timeoutMs) || 120_000, 240_000)) });
+          const a = await r.json().catch(() => null);
+          const content = a?.choices?.[0]?.message?.content;
+          out = r.ok && typeof content === 'string' ? { ok: true, r: { content, usage: a.usage, timings: a.timings } } : { ok: false, error: 'llm ' + r.status + ' ' + JSON.stringify(a).slice(0, 200) };
+        } catch (e) { out = { ok: false, error: 'llm ' + String(e.message || e).slice(0, 200) }; }
+        res.setHeader('content-type', 'text/plain');
+        res.end(seal(out));
+      });
+      return;
+    }
     if (req.method !== 'POST' || req.url !== '/q') { res.statusCode = 404; res.end(); return; }
     const chunks = [];
     req.on('data', (c) => chunks.push(c));

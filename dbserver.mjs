@@ -106,7 +106,7 @@ export function startDbServer({ appKey, appUrl, file, publicUrl }) {
           const a = await r.json().catch(() => null);
           const content = a?.choices?.[0]?.message?.content;
           out = r.ok && typeof content === 'string' ? { ok: true, r: { content, usage: a.usage, timings: a.timings } } : { ok: false, error: 'llm ' + r.status + ' ' + JSON.stringify(a).slice(0, 200) };
-        } catch (e) { out = { ok: false, error: 'llm ' + String(e.message || e).slice(0, 200) }; }
+        } catch (e) { out = { ok: false, error: ('llm ' + String(e.message || e) + ' ' + String(e.cause?.code || e.cause?.message || '')).slice(0, 240) }; }
         res.setHeader('content-type', 'text/plain');
         res.end(seal(out));
       });

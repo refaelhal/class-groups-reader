@@ -205,7 +205,13 @@ function take(m, live = false, bf = null) {
   if (msg.ephemeralMessage) msg = msg.ephemeralMessage.message;
   if (msg.viewOnceMessage) msg = msg.viewOnceMessage.message;
   if (msg.documentWithCaptionMessage) msg = { documentMessage: msg.documentWithCaptionMessage.message?.documentMessage };
-  if (msg.editedMessage) msg = msg.editedMessage.message?.protocolMessage?.editedMessage ?? msg;
+  // 16 Dec 17:30 (his "the Rabbi's long message about tomorrow's test never reached me"): a teacher EDITS a message (adds the
+  // list, fixes the time) and WhatsApp sends that as a protocolMessage (type MESSAGE_EDIT) with no text of its own, which
+  // was dropped, so only the first words were ever saved. An edit is now saved as a NEW message (id <orig>e<time>, edited:true)
+  // with the new text, so it is judged and alerted like any new message.
+  let editOf = '';
+  if (msg.editedMessage) { const pm = msg.editedMessage.message?.protocolMessage; if (pm?.editedMessage) { editOf = pm.key?.id || ''; msg = pm.editedMessage; } }
+  else if (msg.protocolMessage?.editedMessage) { editOf = msg.protocolMessage.key?.id || ''; msg = msg.protocolMessage.editedMessage; }
   if (msg.pollUpdateMessage) {
     if (!m.key.fromMe) return;
     const v = myVote(m, msg.pollUpdateMessage);
@@ -224,11 +230,11 @@ function take(m, live = false, bf = null) {
   const ctx = body.contextInfo;
   const quoted = ctx?.quotedMessage ? (ctx.quotedMessage.conversation || ctx.quotedMessage.extendedTextMessage?.text || ctx.quotedMessage.imageMessage?.caption || '') : '';
   const rec = {
-    id: m.key.id, chat, chatName: groups[chat]?.name || '', from: m.pushName || people[author] || people[authorAlt] || '', author, authorAlt: authorAlt || undefined, fromMe: !!m.key.fromMe,
+    id: editOf ? editOf + 'e' + createHash('md5').update(text).digest('hex').slice(0, 8) : m.key.id, ...(editOf ? { edited: true } : {}), chat, chatName: groups[chat]?.name || '', from: m.pushName || people[author] || people[authorAlt] || '', author, authorAlt: authorAlt || undefined, fromMe: !!m.key.fromMe,
     ts: Number(m.messageTimestamp) || Math.floor(Date.now() / 1000), type: TYPES[kind], text,
     fileName: body.fileName || '', quoted, poll: kind.startsWith('poll') ? (body.options || []).map((o) => o.optionName) : undefined,
   };
-  const key = `msg:${chat}:${m.key.id}`;
+  const key = `msg:${chat}:${rec.id}`;
   if (!rec.fromMe) { othersIds.set(m.key.id, chat); if (othersIds.size > 5000) othersIds.delete(othersIds.keys().next().value); }
   const secret = m.message?.messageContextInfo?.messageSecret || msg.messageContextInfo?.messageSecret;
   if (rec.poll && secret && !polls[m.key.id]) savePoll(m.key.id, { chat, ts: rec.ts, title: text, options: rec.poll, secret: Buffer.from(secret).toString('base64'), creators: [author, authorAlt].filter(Boolean) });
@@ -730,6 +736,8 @@ function connect() {
     for (const m of messages || []) { if (!bfFeed(m)) take(m); if (rfTarget) refetchFile(m, sock); }
   });
   sock.ev.on('chats.update', (ups) => { for (const c of ups) if (c.unreadCount === 0) seenChat(c.id); });
+  // An edit can also arrive as an update of the original message (same id scheme as above, so it is saved once).
+  sock.ev.on('messages.update', (ups) => { for (const u of ups) { const em = u.update?.message; if (u.key && (em?.editedMessage || em?.protocolMessage?.editedMessage)) { try { take({ key: u.key, message: em, messageTimestamp: Math.floor(Date.now() / 1000) }, true); } catch (e) { console.log('edit update: ' + e.message); } } } });
   sock.ev.on('messages.update', (ups) => { for (const u of ups) if ((u.update?.status ?? 0) >= 4 && othersIds.has(u.key?.id)) seenChat(othersIds.get(u.key.id)); });
   sock.ev.on('message-receipt.update', (ups) => { for (const u of ups) if (u.receipt?.readTimestamp && othersIds.has(u.key?.id)) seenChat(othersIds.get(u.key.id)); });
   sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of messages) { if (type === 'notify' || !bfFeed(m)) take(m, type === 'notify'); if (rfTarget) refetchFile(m, sock); } });

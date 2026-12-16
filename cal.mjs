@@ -103,7 +103,7 @@ async function eventsOn(name, date) { // raw events of one Israel day in one cal
   for (const resp of tag(await r.text(), 'response')) {
     const data = tag(resp, 'calendar-data')[0];
     if (!data) continue;
-    const ics = unfold(xmlDecode(data));
+    const ics = unfold(xmlDecode(data.trim().replace(/^<!\[CDATA\[/, '').replace(/\]\]>$/, ''))).trim(); // iCloud wraps it in CDATA
     const ev = ics.split('BEGIN:VEVENT')[1]?.split('END:VEVENT')[0] || '';
     out.push({ href: new URL(hrefOf(resp), url).toString(), etag: (tag(resp, 'getetag')[0] || '').trim().replace(/&quot;/g, '"'), ics, ev });
   }
@@ -172,11 +172,12 @@ async function run(o) {
     ev = setProp(ev, 'LAST-MODIFIED', 'LAST-MODIFIED:' + utc(new Date()));
     const seq = Number(prop(ev, 'SEQUENCE')?.value || 0) + 1;
     ev = setProp(ev, 'SEQUENCE', 'SEQUENCE:' + seq);
-    const head = e.ics.split('BEGIN:VEVENT')[0].trim().split(/\r?\n/).filter((l) => l && l !== 'BEGIN:VCALENDAR');
-    const tail = e.ics.split('END:VEVENT').slice(1).join('END:VEVENT').trim().split(/\r?\n/).filter((l) => l && l !== 'END:VCALENDAR');
+    const ok = (l) => /^[A-Za-z0-9-]+[;:]/.test(l); // keep only real iCalendar lines around the event
+    const head = e.ics.split('BEGIN:VEVENT')[0].trim().split(/\r?\n/).filter((l) => ok(l) && l !== 'BEGIN:VCALENDAR');
+    const tail = e.ics.split('END:VEVENT').slice(1).join('END:VEVENT').trim().split(/\r?\n/).filter((l) => ok(l) && l !== 'END:VCALENDAR');
     const body = ['BEGIN:VCALENDAR', ...head.map(fold), 'BEGIN:VEVENT', ...ev.split(/\r?\n/).filter(Boolean).map(fold), 'END:VEVENT', ...tail.map(fold), 'END:VCALENDAR', ''].join('\r\n');
     const r = await dav(e.href, 'PUT', { body, headers: { 'content-type': 'text/calendar; charset=utf-8', ...(e.etag ? { 'if-match': e.etag } : {}) } });
-    if (!r.ok) throw new Error('iCloud refused the change (' + r.status + ')');
+    if (!r.ok) throw new Error('iCloud refused the change (' + r.status + '): ' + (await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 200));
     const after = describe({ ev, ics: body });
     return { edited: d.title, calendar: o.calendar, before: d.start + ' - ' + d.end, after: after.start + ' - ' + after.end, title: after.title };
   }
@@ -197,9 +198,9 @@ export const TIMETABLE = [ // index = day of week, 0 = Sunday (same as the old a
   [L(G, '09:45', '10:35'), L(EN, '10:40', '12:00'), L(PH, '12:10', '13:40'), L(PH, '14:30', '15:15'), L(HI, '15:30', '17:00')],
   [L(G, '08:45', '10:15'), L('סדר לימוד', '10:30', '11:15'), L(MA, '11:15', '12:55'), L(PE, '12:55', '13:40'), L(LA, '14:30', '15:15'), L(HI, '15:30', '17:00'), L('שעת מחנך', '17:15', '18:00')],
   [L(G, '08:45', '10:15'), L(EN, '10:30', '12:00'), L(MA, '12:10', '13:40'), L(PH, '14:30', '17:00')],
-  [L(G, '08:45', '09:30'), L('שיחה כללית', '09:30', '10:15'), L(MA, '10:30', '12:00'), L(PE, '12:10', '12:55'), L(LI, '12:55', '13:40'), L(LI, '14:30', '15:15'), L(LA, '15:30', '17:00'), L('שיעור חינוך', '17:15', '18:00')],
+  [L(G, '08:45', '09:30'), L('שיעור כללי', '09:30', '10:15'), L(MA, '10:30', '12:00'), L(PE, '12:10', '12:55'), L(LI, '12:55', '13:40'), L(LI, '14:30', '15:15'), L(LA, '15:30', '17:00'), L('שיעור חינוך', '17:15', '18:00')],
   [L(G, '08:45', '10:15'), L(MY, '10:30', '11:15'), L(TA, '11:15', '12:55'), L(LA, '12:55', '13:40'), L(TA, '14:30', '16:15')],
-  [L(G, '09:15', '10:00')],
+  [L('שיעור גמרא (זום)', '09:15', '10:00')], // his Friday Zoom class (16 Dec)
   [],
 ];
 const ilDate = (t = new Date()) => ilText(t).slice(0, 10);

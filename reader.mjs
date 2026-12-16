@@ -196,6 +196,10 @@ function myVote(m, upd) {
 function take(m, live = false, bf = null) {
   const chat = m.key?.remoteJid;
   if (!chat || chat.endsWith('@broadcast') || chat.endsWith('@newsletter') || !m.message || skip.has(chat)) return;
+  // 16 Dec (his "Limit it" in the school-tracker channel): save ONLY the school chats on the list (keep), his own
+  // messages in them included. A new chat is saved only after he says to add it. Until the list has loaded, the
+  // skip list alone applies, so nothing is lost at start.
+  if (keep.size && !keep.has(chat)) return;
   if (!isJidGroup(chat) && !m.key.fromMe && m.pushName && !groups[chat]?.name) { groups[chat] = { ...groups[chat], name: m.pushName, kind: 'dm' }; groupsDirty = true; }
   // History-sync messages carry the group sender in m.participant, not m.key.participant (that left senders as '?').
   const author = m.key.fromMe ? '' : (m.key.participant || m.participant || m.key.participantAlt || (isJidGroup(chat) ? '' : chat));
@@ -621,6 +625,11 @@ if (localOk) storedChunks = (await list('state:').catch(() => [])).length; // so
 
 if (MODE === 'run') {
   for (const r of await list('school').catch(() => [])) if (r.k === 'school') { skip = new Set(open(r.v).skip || []); keep = new Set(open(r.v).keep || []); }
+  // Reload the school list every 10 min, so a chat he adds is saved without a restart. An empty or failed answer
+  // changes nothing.
+  setInterval(async () => {
+    try { for (const r of await list('school')) if (r.k === 'school') { const v = open(r.v); if ((v.keep || []).length) { skip = new Set(v.skip || []); keep = new Set(v.keep); } } } catch {}
+  }, 10 * 60_000).unref?.();
   for (const r of await list('labels').catch(() => [])) if (r.k === 'labels') { Object.assign(labels, open(r.v)); hadLabels = true; }
   for (const r of await list('people').catch(() => [])) if (r.k === 'people') Object.assign(people, open(r.v));
   for (const r of await list('groups').catch(() => [])) if (r.k === 'groups') for (const [jid, c] of Object.entries(open(r.v))) { const { lists, ...rest } = c; groups[jid] = rest; }

@@ -183,6 +183,59 @@ async function run(o) {
   throw new Error('unknown op "' + o.op + '"');
 }
 
+
+// ---------- the gray lessons calendar (16 Dec 21:56, his "only Claude Duet, GitHub and Oracle") ----------
+// Took over from the old Cloudflare app: keeps "שיעורים בבית ספר" filled 14 days ahead from his weekly timetable.
+// Each date is filled ONCE: a date that already has any event there is left alone, and a date once filled is never
+// written again. So a change Claude makes for one day (a test, a cancelled lesson, a day off) always stays.
+const LES = 'שיעורים בבית ספר', LES_SUFFIX = '@school-tracker-lessons', LES_DAYS = 14;
+const LES_STATE = (process.env.WA_DIR || '/tmp') + '/lessons-filled.json';
+const L = (title, start, end) => ({ title, start, end });
+const G = 'שיעור גמרא', EN = 'שיעור אנגלית', PH = 'שיעור פיזיקה', MA = 'שיעור מתמטיקה', LA = 'שיעור לשון', HI = 'שיעור היסטוריה',
+  LI = 'שיעור ספרות', TA = 'שיעור תנ״ך', PE = 'שיעור חינוך גופני', MY = 'שיעור מסילת ישרים';
+export const TIMETABLE = [ // index = day of week, 0 = Sunday (same as the old app's school.ts)
+  [L(G, '09:45', '10:35'), L(EN, '10:40', '12:00'), L(PH, '12:10', '13:40'), L(PH, '14:30', '15:15'), L(HI, '15:30', '17:00')],
+  [L(G, '08:45', '10:15'), L('סדר לימוד', '10:30', '11:15'), L(MA, '11:15', '12:55'), L(PE, '12:55', '13:40'), L(LA, '14:30', '15:15'), L(HI, '15:30', '17:00'), L('שעת מחנך', '17:15', '18:00')],
+  [L(G, '08:45', '10:15'), L(EN, '10:30', '12:00'), L(MA, '12:10', '13:40'), L(PH, '14:30', '17:00')],
+  [L(G, '08:45', '09:30'), L('שיחה כללית', '09:30', '10:15'), L(MA, '10:30', '12:00'), L(PE, '12:10', '12:55'), L(LI, '12:55', '13:40'), L(LI, '14:30', '15:15'), L(LA, '15:30', '17:00'), L('שיעור חינוך', '17:15', '18:00')],
+  [L(G, '08:45', '10:15'), L(MY, '10:30', '11:15'), L(TA, '11:15', '12:55'), L(LA, '12:55', '13:40'), L(TA, '14:30', '16:15')],
+  [L(G, '09:15', '10:00')],
+  [],
+];
+const ilDate = (t = new Date()) => ilText(t).slice(0, 10);
+const addDays = (date, n) => new Date(Date.parse(date + 'T12:00:00Z') + n * 86400_000).toISOString().slice(0, 10);
+export function lessonsFor(date) {
+  return (TIMETABLE[new Date(date + 'T12:00:00Z').getUTCDay()] || []).map((l) => ({
+    uid: `les-${date}-${l.start.replace(':', '')}${LES_SUFFIX}`, title: l.title, start: date + ' ' + l.start, end: date + ' ' + l.end,
+  }));
+}
+async function fillLessons() {
+  let filled = [];
+  try { filled = JSON.parse(readFileSync(LES_STATE, 'utf8')).dates || []; } catch {}
+  const today = ilDate();
+  filled = filled.filter((d) => d >= addDays(today, -7));
+  let wrote = 0;
+  for (let i = 0; i < LES_DAYS; i++) {
+    const date = addDays(today, i);
+    if (filled.includes(date)) continue;
+    const want = lessonsFor(date);
+    if (want.length && !(await eventsOn(LES, date)).length) {
+      const base = await calUrl(LES);
+      for (const l of want) {
+        let ev = [`UID:${l.uid}`, `DTSTAMP:${utc(new Date())}`, fold('SUMMARY:' + esc(l.title)), 'TRANSP:OPAQUE'].join('\r\n');
+        ev = times(ev, l.start, l.end);
+        const r = await dav(base + encodeURIComponent(l.uid.replace(/@/g, '-')) + '.ics', 'PUT', { body: wrap(ev), headers: { 'content-type': 'text/calendar; charset=utf-8', 'if-none-match': '*' } });
+        if (!r.ok && r.status !== 412) throw new Error(`lessons ${date}: iCloud refused (${r.status})`);
+        wrote++;
+      }
+    }
+    filled.push(date);
+    writeFileSync(LES_STATE, JSON.stringify({ dates: filled }));
+  }
+  if (wrote) console.log(`[cal] lessons: wrote ${wrote}`);
+}
+let lessonsAt = 0;
+
 // ---------- the pull request inbox ----------
 let token = '', etag = '', lastId = 0, since = '';
 const gh = (path, init = {}) => fetch('https://api.github.com/repos/' + REPO + path, { ...init, headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'user-agent': 'wa-reader', 'content-type': 'application/json', ...(init.headers || {}) }, signal: AbortSignal.timeout(20_000) });
@@ -221,6 +274,7 @@ async function poll() {
   const email = (s.ICLOUD_EMAIL || '').trim(), pass = (s.ICLOUD_APP_PASSWORD || '').trim();
   auth = email && pass ? 'Basic ' + Buffer.from(email + ':' + pass).toString('base64') : '';
   if (!since) { since = new Date().toISOString(); lastId = 0; save(); } // first look ever: start from now, never replay old requests
+  if (auth && Date.now() - lessonsAt > 3600_000) { lessonsAt = Date.now(); await fillLessons().catch((e) => console.log('[cal] lessons: ' + e.message)); }
   const r = await gh(`/issues/${PR}/comments?per_page=100&since=${encodeURIComponent(since)}`, { headers: etag ? { 'if-none-match': etag } : {} });
   if (r.status === 304 || !r.ok) return;
   etag = r.headers.get('etag') || '';
@@ -248,4 +302,4 @@ export function startCal() {
   tick(); setInterval(tick, 20_000);
   console.log('[cal] watching for calendar requests');
 }
-export const _test = { ilToUtc, fold, esc, setProp, times, wrap, run, describe };
+export const _test = { lessonsFor, ilToUtc, fold, esc, setProp, times, wrap, run, describe };

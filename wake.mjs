@@ -3,7 +3,7 @@
 // refaelhal/school-tracker #293, using his own GitHub key WAKE_GH_TOKEN (from the locked vault). That comment wakes
 // Claude in the channel in ~3 s; Claude judges it and alerts him. A burst (several messages in a few seconds) goes as
 // one comment. Only names of secrets are ever logged, never values. No key yet = nothing is sent (logged once).
-import { vaultSecrets } from './vault.mjs';
+import { vaultSecrets, vaultPublicKey } from './vault.mjs';
 
 const REPO = process.env.WAKE_REPO || 'refaelhal/school-tracker';
 const PR = Number(process.env.WAKE_PR || 293);
@@ -66,6 +66,14 @@ export function wakeAdd(rec) {
 // 16 Dec (his "It's late, the next one will take long"): once each time the server starts and WhatsApp connects, a short
 // "server up" note goes to the same place. It proves the key and the path work without waiting for a school message,
 // and tells Claude the server came back after a restart or outage. Not a school message: Claude doesn't alert on it.
+// The hello also carries this server's PUBLIC key and the NAMES of secrets it holds (never values), so school-tracker's
+// wa-vault workflow can lock a secret for it right here on the pull request, with no app or tunnel in between.
+function lockNote() {
+  try {
+    const have = Object.keys(vaultSecrets());
+    return `<details><summary>Lock key (public)</summary>\n\nHolds: ${have.join(', ') || 'nothing'}\n\n\`\`\`pem\n${vaultPublicKey().trim()}\n\`\`\`\n</details>`;
+  } catch (e) { return ''; }
+}
 let helloSent = false;
 export async function wakeHello() {
   if (helloSent) return;
@@ -77,7 +85,7 @@ export async function wakeHello() {
     const r = await fetch(`https://api.github.com/repos/${REPO}/issues/${PR}/comments`, {
       method: 'POST',
       headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'user-agent': 'wa-reader', 'content-type': 'application/json' },
-      body: JSON.stringify({ body: `<!-- school-wa v1 hello -->\nServer up: WhatsApp connected at ${at} (Israel). Not a school message.` }), signal: AbortSignal.timeout(20_000),
+      body: JSON.stringify({ body: `<!-- school-wa v1 hello -->\nServer up: WhatsApp connected at ${at} (Israel). Not a school message.\n\n` + lockNote() }), signal: AbortSignal.timeout(20_000),
     });
     console.log('[wake] hello ' + r.status);
   } catch (e) { console.log('[wake] hello ' + e.message); }

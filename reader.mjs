@@ -18,6 +18,7 @@ import { writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { mkdirSync, rmSync, readdirSync, readFileSync } from 'node:fs';
 import { randomBytes, createCipheriv, publicEncrypt, createHash, constants as cryptoC } from 'node:crypto';
+import { wakeAdd } from './wake.mjs';
 
 const BASE = process.env.APP_URL || 'https://school-tracker-efi.pages.dev';
 const MODE = process.env.MODE || 'run';
@@ -254,16 +255,19 @@ function take(m, live = false, bf = null) {
   const wantMedia = MEDIA_TYPES.has(rec.type) && (bf ? !bf.have.has('media:' + key.slice(4)) : live);
   if (bf && !wantMedia && bf.known.has(key)) return; // the backfill re-saves only what is missing
   if (wantMedia) {
-    const job = media(m, rec, key, body, !!bf).then(() => bf?.ok(rec), (e) => { bf?.fail(rec, e); pending.set(key, rec); }).finally(() => { inMedia.delete(job); soon(); }); // saved once the photo/voice note is handled
+    const job = media(m, rec, key, body, !!bf).then(() => bf?.ok(rec), (e) => { bf?.fail(rec, e); pending.set(key, rec); }).finally(() => { inMedia.delete(job); soon(); if (live && !bf) wake(rec); }); // saved once the photo/voice note is handled
     inMedia.add(job);
     return job;
   }
   pending.set(key, rec);
-  if (live) soon();
+  if (live) { soon(); wake(rec); }
 }
 // His rule 12 Dec 18:00: a new message must be judged the same second it arrives. A live message is saved ~1 s after
 // it comes in (a burst is sent together), not at the next 20 s save. The 20 s loop stays for history and retries.
 let soonTimer = null, flushing = null;
+// 16 Dec (his "Yes" in the school-tracker channel): on the server, each new school message from someone else also goes to
+// Claude there (wake.mjs), with the voice-note transcript / file text once they are ready.
+function wake(rec) { if (SERVER && MODE === 'run' && !rec.fromMe) wakeAdd(rec); }
 function soon() {
   if (soonTimer || MODE === 'pair') return;
   soonTimer = setTimeout(() => { soonTimer = null; safeFlush().catch((e) => console.log('save messages failed: ' + e.message)); }, 800);

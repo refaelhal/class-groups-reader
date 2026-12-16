@@ -1,0 +1,64 @@
+// New school messages go to Claude in the school-tracker channel (16 Dec, his "Yes" there to "Should I set up steps 1 to 3").
+// How: each new school message (live, not his own) is posted as a comment on the never-merging pull request
+// refaelhal/school-tracker #293, using his own GitHub key WAKE_GH_TOKEN (from the locked vault). That comment wakes
+// Claude in the channel in ~3 s; Claude judges it and alerts him. A burst (several messages in a few seconds) goes as
+// one comment. Only names of secrets are ever logged, never values. No key yet = nothing is sent (logged once).
+import { vaultSecrets } from './vault.mjs';
+
+const REPO = process.env.WAKE_REPO || 'refaelhal/school-tracker';
+const PR = Number(process.env.WAKE_PR || 293);
+const MAX_BODY = 60_000; // GitHub's comment limit is 65,536 characters
+
+const queue = [];
+let timer = null, sending = false, warnedNoKey = false;
+
+const clip = (s, n) => (s && s.length > n ? s.slice(0, n) + ' …' : s || '');
+const hhmm = (ts) => new Date(ts * 1000).toLocaleTimeString('en-GB', { timeZone: 'Asia/Jerusalem', hour: '2-digit', minute: '2-digit' });
+const KIND = { image: '📷 photo', video: '🎥 video', audio: '🎤 voice note', document: '📄 file', sticker: 'sticker', poll: '📊 poll' };
+
+function line(r) {
+  const head = `**${r.chatName || r.chat}** · ${r.from || r.author || '?'} · ${hhmm(r.ts)}${r.edited ? ' · edited' : ''}`;
+  const out = [head];
+  if (r.quoted) out.push('> ' + clip(r.quoted, 300).replace(/\n/g, '\n> '));
+  if (KIND[r.type]) out.push(`[${KIND[r.type]}${r.fileName ? ': ' + r.fileName : ''}${r.media ? ' · ' + r.media : ''}${r.mediaTooBig ? ' · too big to store' : ''}]`);
+  if (r.text) out.push(clip(r.text, 3000));
+  if (r.poll) out.push('options: ' + r.poll.join(' / '));
+  if (r.transcript) out.push('transcript: ' + clip(r.transcript, 3000));
+  if (r.transcribeFailed) out.push('(voice note could not be transcribed)');
+  if (r.docText) out.push('file text: ' + clip(r.docText, 3000));
+  out.push(`\`msg:${r.chat}:${r.id}\``);
+  return out.join('\n');
+}
+
+async function send() {
+  timer = null;
+  if (sending || !queue.length) return;
+  const token = (vaultSecrets().WAKE_GH_TOKEN || '').trim();
+  if (!token) { if (!warnedNoKey) { console.log('[wake] no WAKE_GH_TOKEN in the vault yet; not sent'); warnedNoKey = true; } queue.splice(0, Math.max(0, queue.length - 50)); return; }
+  sending = true;
+  const batch = queue.splice(0, queue.length);
+  let body = '<!-- school-wa v1 -->\n' + batch.map(line).join('\n\n---\n\n');
+  if (body.length > MAX_BODY) body = body.slice(0, MAX_BODY) + '\n\n(cut: too long; the full messages are saved)';
+  for (let i = 0; i < 4; i++) {
+    try {
+      const r = await fetch(`https://api.github.com/repos/${REPO}/issues/${PR}/comments`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'user-agent': 'wa-reader', 'content-type': 'application/json' },
+        body: JSON.stringify({ body }), signal: AbortSignal.timeout(20_000),
+      });
+      if (r.ok) { console.log(`[wake] sent ${batch.length} message(s)`); break; }
+      console.log(`[wake] GitHub answered ${r.status}`);
+      if (r.status === 401 || r.status === 404 || r.status === 422) break; // key or PR wrong: retrying won't help
+    } catch (e) { console.log('[wake] ' + e.message); }
+    await new Promise((ok) => setTimeout(ok, 2000 * 2 ** i));
+  }
+  sending = false;
+  if (queue.length) timer = setTimeout(send, 1000);
+}
+
+/** Queue one new school message for Claude. Sent ~3 s later, together with any others that arrive meanwhile. */
+export function wakeAdd(rec) {
+  if (!rec || rec.fromMe || rec.type === 'vote') return;
+  queue.push(rec);
+  if (!timer && !sending) timer = setTimeout(send, 3000);
+}

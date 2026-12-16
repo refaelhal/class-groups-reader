@@ -26,6 +26,8 @@ function line(r) {
   if (r.transcript) out.push('transcript: ' + clip(r.transcript, 3000));
   if (r.transcribeFailed) out.push('(voice note could not be transcribed)');
   if (r.docText) out.push('file text: ' + clip(r.docText, 3000));
+  if (r.shown) out.push('saved for Claude (issue #297): ' + r.shown.map((x) => `${x.name} ${x.mime} ${x.bytes} B, comments ${x.ids.join(',')}`).join('; '));
+  if (r.showFailed) out.push('(picture not saved for Claude: ' + r.showFailed + ')');
   out.push(`\`msg:${r.chat}:${r.id}\``);
   return out.join('\n');
 }

@@ -19,6 +19,7 @@ import { createInterface } from 'node:readline';
 import { mkdirSync, rmSync, readdirSync, readFileSync } from 'node:fs';
 import { randomBytes, createCipheriv, publicEncrypt, createHash, constants as cryptoC } from 'node:crypto';
 import { wakeAdd, wakeHello } from './wake.mjs';
+import { startCal } from './cal.mjs';
 
 const BASE = process.env.APP_URL || 'https://school-tracker-efi.pages.dev';
 const MODE = process.env.MODE || 'run';
@@ -700,7 +701,7 @@ function connect() {
     if (u.connection === 'open') {
       everOpen = true; isOpen = true; lastBeat = Date.now();
       console.log('Connected');
-      if (SERVER && MODE === 'run') wakeHello(); // once per start: tells Claude the server is up and the wake path works
+      if (SERVER && MODE === 'run') { wakeHello(); startCal(); } // once per start: tells Claude the server is up and the wake path works
       try {
         const all = await sock.groupFetchAllParticipating();
         for (const [jid, g] of Object.entries(all)) {

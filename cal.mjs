@@ -186,10 +186,16 @@ async function run(o) {
 
 
 // ---------- the gray lessons calendar (16 Dec 21:56, his "only Claude Duet, GitHub and Oracle") ----------
-// Took over from the old Cloudflare app: keeps "שיעורים בבית ספר" filled 14 days ahead from his weekly timetable.
+// Took over from the old Cloudflare app: keeps "שיעורים בבית ספר" filled from his weekly timetable to the end of the school year.
 // Each date is filled ONCE: a date that already has any event there is left alone, and a date once filled is never
 // written again. So a change Claude makes for one day (a test, a cancelled lesson, a day off) always stays.
-const LES = 'שיעורים בבית ספר', LES_SUFFIX = '@school-tracker-lessons', LES_DAYS = 14;
+const LES = 'שיעורים בבית ספר', LES_SUFFIX = '@school-tracker-lessons';
+// 16 Dec 22:42, his "Yes": fill through the end of the school year (high schools break for summer on Mon 21.06.2027).
+const LES_END = process.env.LES_END || '2027-06-20';
+const LES_PER_RUN = 30; // dates per run, so iCloud is never flooded; the next run follows 2 minutes later until done
+// Official school breaks of 2026-27 for high schools (no lessons): Purim, Passover, Independence Day, Lag BaOmer, Shavuot.
+const LES_OFF = [['2027-03-23', '2027-03-24'], ['2027-04-13', '2027-04-28'], ['2027-05-12', '2027-05-12'], ['2027-05-25', '2027-05-25'], ['2027-06-10', '2027-06-12']];
+const offDay = (d) => LES_OFF.some(([a, b]) => d >= a && d <= b);
 const LES_STATE = (process.env.WA_DIR || '/tmp') + '/lessons-filled.json';
 const L = (title, start, end) => ({ title, start, end });
 const G = 'שיעור גמרא', EN = 'שיעור אנגלית', PH = 'שיעור פיזיקה', MA = 'שיעור מתמטיקה', LA = 'שיעור לשון', HI = 'שיעור היסטוריה',
@@ -215,11 +221,11 @@ async function fillLessons() {
   try { filled = JSON.parse(readFileSync(LES_STATE, 'utf8')).dates || []; } catch {}
   const today = ilDate();
   filled = filled.filter((d) => d >= addDays(today, -7));
-  let wrote = 0;
-  for (let i = 0; i < LES_DAYS; i++) {
-    const date = addDays(today, i);
+  let wrote = 0, done = 0;
+  for (let date = today; date <= LES_END; date = addDays(date, 1)) {
     if (filled.includes(date)) continue;
-    const want = lessonsFor(date);
+    if (done++ >= LES_PER_RUN) return true; // more to do
+    const want = offDay(date) ? [] : lessonsFor(date);
     if (want.length && !(await eventsOn(LES, date)).length) {
       const base = await calUrl(LES);
       for (const l of want) {
@@ -234,6 +240,7 @@ async function fillLessons() {
     writeFileSync(LES_STATE, JSON.stringify({ dates: filled }));
   }
   if (wrote) console.log(`[cal] lessons: wrote ${wrote}`);
+  return false;
 }
 let lessonsAt = 0;
 
@@ -275,7 +282,7 @@ async function poll() {
   const email = (s.ICLOUD_EMAIL || '').trim(), pass = (s.ICLOUD_APP_PASSWORD || '').trim();
   auth = email && pass ? 'Basic ' + Buffer.from(email + ':' + pass).toString('base64') : '';
   if (!since) { since = new Date().toISOString(); lastId = 0; save(); } // first look ever: start from now, never replay old requests
-  if (auth && Date.now() - lessonsAt > 3600_000) { lessonsAt = Date.now(); await fillLessons().catch((e) => console.log('[cal] lessons: ' + e.message)); }
+  if (auth && Date.now() - lessonsAt > 3600_000) { lessonsAt = Date.now(); if (await fillLessons().catch((e) => { console.log('[cal] lessons: ' + e.message); return false; })) lessonsAt = Date.now() - 3600_000 + 120_000; }
   const r = await gh(`/issues/${PR}/comments?per_page=100&since=${encodeURIComponent(since)}`, { headers: etag ? { 'if-none-match': etag } : {} });
   if (r.status === 304 || !r.ok) return;
   etag = r.headers.get('etag') || '';

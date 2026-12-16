@@ -62,3 +62,23 @@ export function wakeAdd(rec) {
   queue.push(rec);
   if (!timer && !sending) timer = setTimeout(send, 3000);
 }
+
+// 16 Dec (his "It's late, the next one will take long"): once each time the server starts and WhatsApp connects, a short
+// "server up" note goes to the same place. It proves the key and the path work without waiting for a school message,
+// and tells Claude the server came back after a restart or outage. Not a school message: Claude doesn't alert on it.
+let helloSent = false;
+export async function wakeHello() {
+  if (helloSent) return;
+  const token = (vaultSecrets().WAKE_GH_TOKEN || '').trim();
+  if (!token) return;
+  helloSent = true;
+  const at = new Date().toLocaleString('en-GB', { timeZone: 'Asia/Jerusalem', hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' });
+  try {
+    const r = await fetch(`https://api.github.com/repos/${REPO}/issues/${PR}/comments`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'user-agent': 'wa-reader', 'content-type': 'application/json' },
+      body: JSON.stringify({ body: `<!-- school-wa v1 hello -->\nServer up: WhatsApp connected at ${at} (Israel). Not a school message.` }), signal: AbortSignal.timeout(20_000),
+    });
+    console.log('[wake] hello ' + r.status);
+  } catch (e) { console.log('[wake] hello ' + e.message); }
+}

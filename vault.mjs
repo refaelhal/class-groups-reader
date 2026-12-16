@@ -45,32 +45,3 @@ export function vaultAdd(box) {
   writeFileSync(DIR + '/secrets.json', JSON.stringify({ ...vaultSecrets(), ...add }), { mode: 0o600 });
   return Object.keys(add);
 }
-
-export function startVault({ appKey, appUrl }) {
-  if (!appKey) return;
-  const call = async (path, init = {}) => {
-    const r = await fetch(appUrl + path, { ...init, headers: { authorization: 'Bearer ' + appKey, 'content-type': 'application/json' }, signal: AbortSignal.timeout(30_000) });
-    if (!r.ok) throw new Error(path.split('?')[0] + ' ' + r.status);
-    return r.json();
-  };
-  const get = async (k) => (await call(`/api/wa/list?order=k&prefix=${encodeURIComponent(k)}&since=0&limit=5`)).rows?.find((r) => r.k === k)?.v;
-  const publish = (del = []) => call('/api/wa/put', { method: 'POST', body: JSON.stringify({
-    items: [{ k: 'vault-pub', v: JSON.stringify({ pem: readFileSync(DIR + '/pub.pem', 'utf8'), have: Object.keys(vaultSecrets()), at: new Date().toISOString() }) }], del,
-  }) });
-
-  vaultPublicKey();
-  let published = false;
-  const tick = async () => {
-    try {
-      if (!published) { await publish(); published = true; }
-      const raw = await get('vault-box');
-      if (!raw) return;
-      const add = openBox(JSON.parse(raw), readFileSync(DIR + '/key.pem', 'utf8'));
-      writeFileSync(DIR + '/secrets.json', JSON.stringify({ ...vaultSecrets(), ...add }), { mode: 0o600 });
-      await publish(['vault-box']);
-      console.log('[vault] saved: ' + Object.keys(add).join(', '));
-    } catch (e) { console.log('[vault] ' + e.message); }
-  };
-  tick();
-  setInterval(tick, 2 * 60_000).unref?.(); // one cheap read every 2 min
-}

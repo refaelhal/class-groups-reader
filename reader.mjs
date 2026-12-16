@@ -17,7 +17,7 @@ import { writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { mkdirSync, rmSync, readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { randomBytes, createCipheriv, publicEncrypt, createHash, constants as cryptoC } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
 import { wakeAdd, wakeHello } from './wake.mjs';
 import { startCal } from './cal.mjs';
 import { showMedia } from './show.mjs';
@@ -218,7 +218,6 @@ function take(m, live = false, bf = null) {
     if (!v) return;
     const rec = { id: m.key.id, chat, chatName: groups[chat]?.name || '', from: '', author: '', fromMe: true, ts: Number(m.messageTimestamp) || Math.floor(Date.now() / 1000), type: 'vote',
       text: v.chosen.length ? 'הצבעתי: ' + v.chosen.join(' / ') : 'ביטלתי את ההצבעה', fileName: '', quoted: v.poll.title || '', poll: v.poll.options };
-    keepCopy(rec);
     pending.set(`msg:${chat}:${m.key.id}`, rec);
     if (live) soon();
     return;
@@ -238,7 +237,6 @@ function take(m, live = false, bf = null) {
   if (!rec.fromMe) { othersIds.set(m.key.id, chat); if (othersIds.size > 5000) othersIds.delete(othersIds.keys().next().value); }
   const secret = m.message?.messageContextInfo?.messageSecret || msg.messageContextInfo?.messageSecret;
   if (rec.poll && secret && !polls[m.key.id]) savePoll(m.key.id, { chat, ts: rec.ts, title: text, options: rec.poll, secret: Buffer.from(secret).toString('base64'), creators: [author, authorAlt].filter(Boolean) });
-  keepCopy(rec);
   // 10 Dec: a re-pair pours in the WHOLE history of every chat (~55k rows in one go) and that used up the database's
   // free daily limits. Old history is never needed: store only the last 4 days (covers an outage), the rest stays in
   // the encrypted run copy.
@@ -378,9 +376,6 @@ async function media(m, rec, key, body, old = false) {
       pending.set(mk, { mime: body.mimetype || '', name: rec.fileName || '', size: buf.length, parts: n });
       rec.media = mk;
     } else rec.mediaTooBig = buf.length;
-    // Every photo/file also goes whole into the encrypted copy, whatever its size (5 Dec: the teacher's
-    // 'ריכוז בגרויות' PDF, over the database's 1 MB, was lost).
-    if (!SERVER && buf.length <= 40_000_000 && !skip.has(rec.chat)) { copyMedia.push({ key: 'media:' + key.slice(4), mime: body.mimetype || '', name: rec.fileName || '', b64: buf.toString('base64') }); copyDirty = true; }
   }
   // 16 Dec (his "Yes" in the school-tracker channel): Claude must SEE new school photos and videos, not only know one
   // was sent. The photo (or 4 frames of a video) goes to the private photo-store issue first (show.mjs), so the
@@ -388,31 +383,7 @@ async function media(m, rec, key, body, old = false) {
   const fresh = SERVER && MODE === 'run' && !old && !rec.fromMe && keep.has(rec.chat);
   if (fresh && (rec.type === 'image' || rec.type === 'video' || (rec.type === 'document' && /^image\//.test(body.mimetype || '')))) await showMedia(rec, 'media:' + key.slice(4), buf, body.mimetype || '');
   if (fresh && rec.type === 'video' && buf.length <= 25_000_000) rec.transcript = (await transcribe(buf).catch(() => '')) || undefined;
-  keepCopy(rec); // again, now with the transcript / media key (the later copy wins when read)
   pending.set(key, rec);
-}
-
-// ---------- third copy, outside Cloudflare (his rule 5 Dec 22:13: Claude must ALWAYS be able to read the messages) ----------
-// Every message taken in this run also goes into /tmp/wa-copy.enc, uploaded as this run's artifact (kept 3 days). It is
-// encrypted with the public key in this repo (AES-256-GCM, key wrapped with RSA-OAEP); only Claude's private key, kept
-// outside GitHub, opens it. So this public repo's artifacts show nothing, and the messages survive any database outage.
-const copy = [];
-const copyMedia = []; // photos/files over 1 MB (the database keeps only up to 1 MB)
-let copyDirty = false;
-function keepCopy(rec) { if (MODE === 'run' && !SERVER && !skip.has(rec.chat)) { copy.push({ ...rec }); copyDirty = true; } }
-function writeCopy() {
-  if (!copyDirty) return;
-  try {
-    const names = {};
-    for (const r of copy) if (groups[r.chat]?.name) names[r.chat] = groups[r.chat].name;
-    const plain = Buffer.from(JSON.stringify({ at: new Date().toISOString(), names, msgs: copy, media: copyMedia }));
-    const k = randomBytes(32), iv = randomBytes(12);
-    const c = createCipheriv('aes-256-gcm', k, iv);
-    const d = Buffer.concat([c.update(gzipSync(plain)), c.final()]);
-    const wrapped = publicEncrypt({ key: readFileSync(new URL('./wa-copy-public.pem', import.meta.url)), padding: cryptoC.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' }, k);
-    writeFileSync('/tmp/wa-copy.enc', JSON.stringify({ v: 1, k: wrapped.toString('base64'), iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), d: d.toString('base64') }));
-    copyDirty = false;
-  } catch (e) { console.log('copy failed: ' + e.message); }
 }
 
 let saved = 0;
@@ -429,7 +400,7 @@ async function flush() {
   if (pending.size) { await new Promise((ok) => setTimeout(ok, 1500)); await flush(); } // gentle on the free database
 }
 async function status(extra) {
-  await put([{ k: 'status', v: seal({ at: new Date().toISOString(), mode: MODE, chain: process.env.CHAIN === '1', server: SERVER, savedThisRun: saved, ...extra }) }]).catch(() => {});
+  await put([{ k: 'status', v: seal({ at: new Date().toISOString(), mode: MODE, server: SERVER, savedThisRun: saved, ...extra }) }]).catch(() => {});
 }
 
 // ---------- backfill: every old school photo/file (his words 12 Dec: "Claude should see every photo ever") ----------
@@ -656,24 +627,6 @@ let stop = false, loggedOut = false, everOpen = false, codeAsked = 0;
 // guard calls the reader stopped when a server status is over 20 min old.
 let isOpen = false, lastBeat = Date.now();
 let lastMarkRead = 0;
-// REFETCH='chat|anchorId|anchorTsMs|targetId' (one run only): asks the phone for the messages just before anchorId,
-// then downloads targetId's file again (WhatsApp re-uploads it if the old link expired) into the encrypted copy.
-// 6 Dec: the teacher's 'ריכוז בגרויות' PDF came before files over 1 MB were kept.
-const [rfChat, rfAnchor, rfTs, rfTarget] = String(process.env.REFETCH || '').split('|');
-let rfAsked = false, rfDone = false;
-async function refetchFile(m, sock) {
-  if (rfDone || m.key?.id !== rfTarget) return;
-  rfDone = true;
-  try {
-    const buf = await downloadMediaMessage(m, 'buffer', {}, { logger: pino({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage });
-    let msg = m.message || {}; if (msg.documentWithCaptionMessage) msg = msg.documentWithCaptionMessage.message || {};
-    const body = msg.documentMessage || msg.imageMessage || {};
-    copyMedia.push({ key: `media:${rfChat}:${rfTarget}`, mime: body.mimetype || '', name: body.fileName || '', b64: buf.toString('base64') });
-    copyDirty = true; writeCopy();
-    console.log('Refetch: file saved to the encrypted copy (' + buf.length + ' bytes)');
-  } catch (e) { rfDone = false; console.log('Refetch download failed: ' + e.message); }
-}
-
 let curSock = null;
 function connect() {
   const sock = curSock = makeWASocket({
@@ -718,10 +671,6 @@ function connect() {
         groupsDirty = true;
       } catch {}
       await saveState().catch((e) => console.log('save session failed: ' + e.message));
-      if (MODE === 'run' && rfChat && !rfAsked) {
-        rfAsked = true;
-        await sock.fetchMessageHistory(15, { remoteJid: rfChat, id: rfAnchor, fromMe: false }, Number(rfTs)).then(() => console.log('Refetch: asked the phone')).catch((e) => console.log('Refetch ask failed: ' + e.message));
-      }
       await status({ linked: true, chats: Object.keys(groups).length, lists: Object.values(labels).filter((l) => !l.deleted).map((l) => l.name) });
       if (SERVER && MODE === 'run' && !bfStarted) { bfStarted = true; setTimeout(() => backfill().catch((e) => console.log('backfill stopped: ' + e.message)), 6 * 60_000); }
     }
@@ -749,14 +698,14 @@ function connect() {
     bfLog.push({ at: new Date().toISOString().slice(11, 19), ev: 'history', syncType, n: (messages || []).length, chats: new Set((messages || []).map((x) => x.key?.remoteJid)).size }); bfLog.splice(0, bfLog.length - 15);
     contactNames(contacts || []);
     for (const c of chats || []) if (c.id && c.name && !groups[c.id]?.name) { groups[c.id] = { ...groups[c.id], name: c.name, kind: isJidGroup(c.id) ? 'group' : 'dm' }; groupsDirty = true; }
-    for (const m of messages || []) { if (!bfFeed(m)) take(m); if (rfTarget) refetchFile(m, sock); }
+    for (const m of messages || []) { if (!bfFeed(m)) take(m); }
   });
   sock.ev.on('chats.update', (ups) => { for (const c of ups) if (c.unreadCount === 0) seenChat(c.id); });
   // An edit can also arrive as an update of the original message (same id scheme as above, so it is saved once).
   sock.ev.on('messages.update', (ups) => { for (const u of ups) { const em = u.update?.message; if (u.key && (em?.editedMessage || em?.protocolMessage?.editedMessage)) { try { take({ key: u.key, message: em, messageTimestamp: Math.floor(Date.now() / 1000) }, true); } catch (e) { console.log('edit update: ' + e.message); } } } });
   sock.ev.on('messages.update', (ups) => { for (const u of ups) if ((u.update?.status ?? 0) >= 4 && othersIds.has(u.key?.id)) seenChat(othersIds.get(u.key.id)); });
   sock.ev.on('message-receipt.update', (ups) => { for (const u of ups) if (u.receipt?.readTimestamp && othersIds.has(u.key?.id)) seenChat(othersIds.get(u.key.id)); });
-  sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of messages) { if (type === 'notify' || !bfFeed(m)) take(m, type === 'notify'); if (rfTarget) refetchFile(m, sock); } });
+  sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of messages) { if (type === 'notify' || !bfFeed(m)) take(m, type === 'notify'); } });
   return sock;
 }
 let sock = connect();
@@ -768,14 +717,12 @@ while (!stop && Date.now() < deadline) {
     lastBeat = Date.now();
     await status({ linked: true, chats: Object.keys(groups).length, lists: Object.values(labels).filter((l) => !l.deleted).map((l) => l.name) });
   }
-  writeCopy();
   await safeFlush().catch((e) => console.log('save messages failed: ' + e.message));
   if (SERVER && MODE === 'run' && isOpen && Date.now() - lastMarkRead > 60_000) { lastMarkRead = Date.now(); await markReadDone(curSock).catch((e) => console.log('mark read: ' + e.message)); }
   if (everOpen && Date.now() - lastStateSave > 120_000) { lastStateSave = Date.now(); await saveState().catch((e) => console.log('save session failed: ' + e.message)); }
 }
 stop = true;
 await Promise.race([Promise.all([...inMedia]), new Promise((ok) => setTimeout(ok, 120_000))]);
-writeCopy();
 await safeFlush().catch((e) => console.log('save messages failed: ' + e.message));
 if (loggedOut) {
   console.log('WhatsApp logged this device out. Pair again.');
@@ -787,12 +734,4 @@ if (everOpen) await saveState().catch((e) => console.log('save session failed: '
 await status({ linked: !!state.creds.registered && everOpen, chats: Object.keys(groups).length, lists: Object.values(labels).filter((l) => !l.deleted).map((l) => l.name) });
 console.log(`Done. Saved ${saved} items. Linked: ${!!state.creds.registered}`);
 try { sock.end(undefined); } catch {}
-// Start the next run right away so the reader is (almost) always connected. The 30-minute schedule restarts the chain if it breaks.
-if (MODE === 'run' && everOpen && process.env.CHAIN === '1') {
-  const r = await fetch(`https://api.github.com/repos/${process.env.GITHUB_REPOSITORY}/actions/workflows/read.yml/dispatches`, {
-    method: 'POST', headers: { authorization: `Bearer ${process.env.GITHUB_TOKEN}`, accept: 'application/vnd.github+json' },
-    body: JSON.stringify({ ref: process.env.GITHUB_REF_NAME || 'main', inputs: { mode: 'run' } }),
-  }).catch((e) => ({ status: e.message }));
-  console.log('Next run: ' + r.status);
-}
 process.exit(everOpen ? 0 : 1);

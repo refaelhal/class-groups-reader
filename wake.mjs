@@ -4,6 +4,9 @@
 // Claude in the channel in ~3 s; Claude judges it and alerts him. A burst (several messages in a few seconds) goes as
 // one comment. Only names of secrets are ever logged, never values. No key yet = nothing is sent (logged once).
 import { vaultSecrets, vaultPublicKey } from './vault.mjs';
+import { statfsSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { totalmem, freemem } from 'node:os';
 
 const REPO = process.env.WAKE_REPO || 'refaelhal/school-tracker';
 const PR = Number(process.env.WAKE_PR || 293);
@@ -76,6 +79,22 @@ function lockNote() {
     return `<details><summary>Lock key (public)</summary>\n\nHolds: ${have.join(', ') || 'nothing'}\n\n\`\`\`pem\n${vaultPublicKey().trim()}\n\`\`\`\n</details>`;
   } catch (e) { return ''; }
 }
+// 16 Dec (his "check every limit everything we use has"): the hello also says when the GitHub key expires (a
+// fine-grained key stops working on that date and the whole path goes quiet), plus disk, memory and the video tool.
+async function limitsNote(token) {
+  const out = [];
+  try {
+    const r = await fetch('https://api.github.com/rate_limit', { headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'user-agent': 'wa-reader' }, signal: AbortSignal.timeout(15_000) });
+    const exp = r.headers.get('github-authentication-token-expiration');
+    out.push('GitHub key expires: ' + (exp || 'never (no date set)'));
+    out.push(`GitHub calls left this hour: ${r.headers.get('x-ratelimit-remaining')}/${r.headers.get('x-ratelimit-limit')}`);
+  } catch (e) { out.push('GitHub key expiry: could not check'); }
+  try { const f = statfsSync(process.env.WA_DIR || '/tmp'); out.push(`Disk free: ${(f.bavail * f.bsize / 1e9).toFixed(1)} of ${(f.blocks * f.bsize / 1e9).toFixed(1)} GB`); } catch {}
+  try { out.push(`Database: ${(statSync(process.env.DB_FILE || '/home/wa/app.sqlite').size / 1e6).toFixed(0)} MB`); } catch {}
+  out.push(`Memory free: ${(freemem() / 1e6).toFixed(0)} of ${(totalmem() / 1e6).toFixed(0)} MB`);
+  try { execFileSync('python3', ['-c', 'import imageio_ffmpeg; imageio_ffmpeg.get_ffmpeg_exe()'], { timeout: 20_000, stdio: 'ignore' }); out.push('Video tool: ready'); } catch { out.push('Video tool: not installed yet'); }
+  return out.join('\n');
+}
 let helloSent = false;
 export async function wakeHello() {
   if (helloSent) return;
@@ -87,7 +106,7 @@ export async function wakeHello() {
     const r = await fetch(`https://api.github.com/repos/${REPO}/issues/${PR}/comments`, {
       method: 'POST',
       headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'user-agent': 'wa-reader', 'content-type': 'application/json' },
-      body: JSON.stringify({ body: `<!-- school-wa v1 hello -->\nServer up: WhatsApp connected at ${at} (Israel). Not a school message.\n\n` + lockNote() }), signal: AbortSignal.timeout(20_000),
+      body: JSON.stringify({ body: `<!-- school-wa v1 hello -->\nServer up: WhatsApp connected at ${at} (Israel). Not a school message.\n\n` + (await limitsNote(token)) + '\n\n' + lockNote() }), signal: AbortSignal.timeout(20_000),
     });
     console.log('[wake] hello ' + r.status);
   } catch (e) { console.log('[wake] hello ' + e.message); }

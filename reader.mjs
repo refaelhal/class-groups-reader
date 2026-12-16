@@ -3,10 +3,9 @@
 // as read once Claude handled its item (markReadDone), and tells the app when he read a chat himself (seenChat).
 // It reads every chat (groups and private chats) and WhatsApp Lists (e.g. "Beit Sefer"); Claude decides
 // which chats are school ones and keeps mainly those.
-// What it keeps (the linked-device session and the group messages) goes straight to the school tracker
-// app's own database (/api/wa/*), which only lets in GitHub runs of this repo, proven with a GitHub OIDC
-// token, so there are no passwords or secrets anywhere. Nothing about messages or groups is ever printed,
-// because this repo's logs are public.
+// What it keeps (the linked-device session and the group messages) stays in a SQLite file on the server's own
+// disk (16 Dec 21:56, his rule "only Claude Duet, GitHub and Oracle": no Cloudflare app in between any more).
+// Nothing about messages or groups is ever printed, because this repo's logs are public.
 //
 // MODE=pair  PHONE=972...  -> asks WhatsApp for an 8-letter pairing code and posts it as this commit's status
 // MODE=run                 -> stays connected for RUN_MINUTES, saving new group messages every 20 s
@@ -17,11 +16,11 @@ import { execSync, spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { mkdirSync, rmSync, readdirSync, readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, createCipheriv, publicEncrypt, createHash, constants as cryptoC } from 'node:crypto';
 import { wakeAdd, wakeHello } from './wake.mjs';
 import { startCal } from './cal.mjs';
 
-const BASE = process.env.APP_URL || 'https://school-tracker-efi.pages.dev';
 const MODE = process.env.MODE || 'run';
 const RUN_MS = (Number(process.env.RUN_MINUTES) || 20) * 60_000;
 // SERVER mode (10 Dec, his choice "an always-on free server"): WA_DIR = a folder that survives restarts. The session
@@ -36,33 +35,11 @@ if (SUPERVISOR) {
   const busy = () => { try { const c = spawn('nice', ['-n', '19', process.execPath, '-e', 'const t=Date.now()+8*60e3;while(Date.now()<t){}'], { stdio: 'ignore' }); process.once('exit', () => { try { c.kill(); } catch {} }); } catch {} };
   setTimeout(busy, 60_000).unref();
   setInterval(busy, 60 * 60_000).unref();
-  // The always-on server also holds the app's main database (dbserver.mjs, his choice 10 Dec: no daily limit). This
-  // process stays up for it (and its tunnel keeps one address); the WhatsApp reader runs as a child that is restarted
-  // whenever it ends (every RUN_MINUTES, after a disconnect, or while not linked yet).
-  // FAST CALENDAR CHECK (his rule 13 Dec 21:04 "every change 100% instant"): iCloud has no push for outside code, so
-  // this always-on server pokes the app every 20 s, 07:00-22:00 Israel; the app does one cheap getctag check and wakes
-  // Claude only on a real change (the app's every-minute cron stays as the net). Errors back off up to 5 min.
-  const tickKey = (process.env.APP_KEY || '').trim();
-  if (tickKey) {
-    let wait = 20_000;
-    const ilHour = () => Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jerusalem', hour: '2-digit', hourCycle: 'h23' }).format(new Date()));
-    const tick = async () => {
-      const h = ilHour();
-      if (h >= 7 && h < 22) {
-        try {
-          const r = await fetch(BASE + '/api/tick', { method: 'POST', headers: { authorization: 'Bearer ' + tickKey }, signal: AbortSignal.timeout(25_000) });
-          wait = r.ok ? 20_000 : Math.min(wait * 2, 300_000);
-        } catch { wait = Math.min(wait * 2, 300_000); }
-      } else wait = 60_000;
-      setTimeout(tick, wait).unref();
-    };
-    setTimeout(tick, 30_000).unref();
-  }
-  const { startDbServer } = await import('./dbserver.mjs');
-  try { startDbServer({ appKey: (process.env.APP_KEY || '').trim(), appUrl: BASE, file: process.env.DB_FILE || '/home/wa/app.sqlite' }); }
-  catch (e) { console.log('[db] failed to start: ' + e.message); }
-  try { (await import('./vault.mjs')).startVault({ appKey: (process.env.APP_KEY || '').trim(), appUrl: BASE }); }
-  catch (e) { console.log('[vault] failed to start: ' + e.message); }
+  // This process stays up; the WhatsApp reader runs as a child that is restarted whenever it ends (every
+  // RUN_MINUTES, after a disconnect, or while not linked yet).
+  // 16 Dec 21:56 (his rule: only Claude Duet, GitHub and Oracle): the old Cloudflare app is cut off. No 20-second
+  // poke of the app, no database server or tunnel for it, and the tunnel program it downloaded is removed.
+  rmSync((process.env.DB_FILE || '/home/wa/app.sqlite').replace(/[^/]+$/, '') + 'cloudflared', { force: true });
   let child = null;
   process.once('exit', () => { try { child?.kill(); } catch {} });
   const runReader = () => {
@@ -78,38 +55,41 @@ if (SUPERVISOR) {
 // ---------- storage ----------
 const seal = (obj) => JSON.stringify(obj);
 const open = (v) => JSON.parse(v);
-let oidc = { at: 0, v: '' };
-async function idToken() {
-  if (process.env.APP_KEY) return process.env.APP_KEY.trim(); // the always-on server signs in with a key, not GitHub
-  if (Date.now() - oidc.at < 4 * 60_000) return oidc.v;
-  const u = process.env.ACTIONS_ID_TOKEN_REQUEST_URL, t = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
-  if (!u || !t) throw new Error('needs permissions: id-token: write');
-  const r = await fetch(u + '&audience=school-tracker-wa', { headers: { authorization: 'Bearer ' + t } });
-  oidc = { at: Date.now(), v: (await r.json()).value };
-  return oidc.v;
+// The reader's own key/value table (wa: k, v, at) in the server's SQLite file, the same table the old app used,
+// so everything already saved (session backup, school list, names, messages) is still there.
+let kv = null;
+function store() {
+  if (kv) return kv;
+  const db = new DatabaseSync(process.env.DB_FILE || '/home/wa/app.sqlite');
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
+  db.exec('CREATE TABLE IF NOT EXISTS wa (k TEXT PRIMARY KEY, v TEXT NOT NULL, at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS wa_at ON wa (at);');
+  kv = {
+    db,
+    up: db.prepare('INSERT INTO wa (k, v, at) VALUES (?, ?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v, at = excluded.at'),
+    del: db.prepare('DELETE FROM wa WHERE k = ?'),
+    page: db.prepare('SELECT k, v, at FROM wa WHERE k >= ? AND k < ? AND k > ? ORDER BY k LIMIT ?'),
+  };
+  return kv;
 }
-async function api(path, init = {}) {
-  for (let i = 0; ; i++) {
-    try {
-      const r = await fetch(BASE + path, { ...init, headers: { authorization: 'Bearer ' + (await idToken()), 'content-type': 'application/json' }, signal: AbortSignal.timeout(30_000) });
-      if (!r.ok) throw new Error(path.split('?')[0] + ' ' + r.status);
-      return await r.json();
-    } catch (e) {
-      if (i >= 3) throw e;
-      await new Promise((ok) => setTimeout(ok, 2000 * (i + 1)));
-    }
-  }
+async function put(items = [], del = []) {
+  const s = store(), now = Date.now();
+  if (del.includes('school')) throw new Error('the school list cannot be deleted');
+  s.db.exec('BEGIN');
+  try {
+    for (const it of items) s.up.run(String(it.k), String(it.v), now);
+    for (const k of del) s.del.run(String(k));
+    s.db.exec('COMMIT');
+  } catch (e) { s.db.exec('ROLLBACK'); throw e; }
+  return { ok: true, at: now };
 }
-const put = (items, del = []) => api('/api/wa/put', { method: 'POST', body: JSON.stringify({ items, del }) });
 async function list(prefix, limit = 1000) {
-  const out = [];
-  let since = 0, after = '';
+  const s = store(), out = [];
+  let after = '';
   for (;;) {
-    const j = await api(`/api/wa/list?order=k&prefix=${encodeURIComponent(prefix)}&since=${since}&after=${encodeURIComponent(after)}&limit=${limit}`);
-    if (j.dbDown) throw new Error('database busy'); // the KV fallback copy is partial: never treat it as the full list
-    out.push(...j.rows);
-    if (!j.more) return out;
-    after = j.rows.at(-1).k; // walk by key: cheap reads (D1 free tier)
+    const rows = s.page.all(prefix, prefix + '\uffff', after, limit);
+    out.push(...rows);
+    if (rows.length < limit) return out;
+    after = rows.at(-1).k;
   }
 }
 

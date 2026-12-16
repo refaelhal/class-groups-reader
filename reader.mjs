@@ -522,7 +522,11 @@ async function backfill() {
   if (job && st.jobAt !== (job.at || '')) st = { chats: {}, jobAt: job.at || '', failed: st.failed || {} }; // a new job starts fresh
   if (job && !st.done) await bfJob(job, chats, st);
   // (4) from now on, every hour: the sweep (a photo/file that came while the reader was away is fetched within the hour)
-  while (!stop) { await sleep(60 * 60_000); if (!stop) await sweep(chats, st); }
+  // Quiet night (his rule 16 Dec: "no checks 00:00-07:00"): no sweep then; new messages are still saved as they come.
+  while (!stop) { await sleep(60 * 60_000); if (!stop && !quietNight()) await sweep(chats, st); }
+}
+function quietNight() {
+  return Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jerusalem', hour: '2-digit', hourCycle: 'h23' }).format(new Date())) < 7;
 }
 async function sweep(chats, st) {
   // (1) the last 4 days of every school chat

@@ -166,6 +166,17 @@ function withLists() {
 }
 const pending = new Map();
 let keep = new Set(); // the school chats (Claude's list): the backfill and the hourly sweep cover these
+// 16 Dec 21:20: after a restart the list comes from the app only once the new tunnel address is known (up to 5 min);
+// until then every chat was saved and one non-school message reached Claude. The last good list is now kept on the
+// server's disk and loaded first, and only chats on the list ever go to Claude.
+const SCHOOL_FILE = (process.env.WA_DIR || '/tmp/wa-auth') + '/school-list.json';
+function setSchool(v) {
+  if (!v || !(v.keep || []).length) return false;
+  skip = new Set(v.skip || []); keep = new Set(v.keep);
+  if (SERVER) try { writeFileSync(SCHOOL_FILE, JSON.stringify({ keep: v.keep, skip: v.skip || [] }), { mode: 0o600 }); } catch {}
+  return true;
+}
+if (SERVER) try { const v = JSON.parse(readFileSync(SCHOOL_FILE, 'utf8')); skip = new Set(v.skip || []); keep = new Set(v.keep || []); } catch {}
 const MEDIA_TYPES = new Set(['image', 'audio', 'document', 'video']);
 const TYPES = { conversation: 'text', extendedTextMessage: 'text', imageMessage: 'image', videoMessage: 'video', documentMessage: 'document', documentWithCaptionMessage: 'document', audioMessage: 'audio', stickerMessage: 'sticker', pollCreationMessage: 'poll', pollCreationMessageV2: 'poll', pollCreationMessageV3: 'poll', locationMessage: 'location', contactMessage: 'contact' };
 // HIS OWN POLL VOTES (his 14 Dec 15:02 "next time detect it yourself"): a vote is encrypted with the poll's secret, so
@@ -268,7 +279,7 @@ function take(m, live = false, bf = null) {
 let soonTimer = null, flushing = null;
 // 16 Dec (his "Yes" in the school-tracker channel): on the server, each new school message from someone else also goes to
 // Claude there (wake.mjs), with the voice-note transcript / file text once they are ready.
-function wake(rec) { if (SERVER && MODE === 'run' && !rec.fromMe) wakeAdd(rec); }
+function wake(rec) { if (SERVER && MODE === 'run' && !rec.fromMe && keep.has(rec.chat)) wakeAdd(rec); }
 function soon() {
   if (soonTimer || MODE === 'pair') return;
   soonTimer = setTimeout(() => { soonTimer = null; safeFlush().catch((e) => console.log('save messages failed: ' + e.message)); }, 800);
@@ -527,8 +538,9 @@ async function backfill() {
   // until then reads come from a partial copy. So the school list is (re)loaded here, and an empty one means "wait".
   for (let i = 0; !st; i++) {
     try {
-      for (const r of await list('school')) if (r.k === 'school') { skip = new Set(open(r.v).skip || []); keep = new Set(open(r.v).keep || []); }
-      if (!keep.size) throw new Error('no school list yet');
+      let got = false;
+      for (const r of await list('school')) if (r.k === 'school') got = setSchool(open(r.v)) || got;
+      if (!got) throw new Error('no school list yet');
       const rows = await list('backfill');
       st = { chats: {} };
       for (const r of rows) { if (r.k === 'backfill') job = open(r.v); if (r.k === 'backfill-status') st = { chats: {}, ...open(r.v) }; }
@@ -631,11 +643,11 @@ if (MODE === 'pair') { rmSync(DIR, { recursive: true, force: true }); mkdirSync(
 if (localOk) storedChunks = (await list('state:').catch(() => [])).length; // so the backup save replaces the old chunks
 
 if (MODE === 'run') {
-  for (const r of await list('school').catch(() => [])) if (r.k === 'school') { skip = new Set(open(r.v).skip || []); keep = new Set(open(r.v).keep || []); }
+  for (const r of await list('school').catch(() => [])) if (r.k === 'school') setSchool(open(r.v));
   // Reload the school list every 10 min, so a chat he adds is saved without a restart. An empty or failed answer
   // changes nothing.
   setInterval(async () => {
-    try { for (const r of await list('school')) if (r.k === 'school') { const v = open(r.v); if ((v.keep || []).length) { skip = new Set(v.skip || []); keep = new Set(v.keep); } } } catch {}
+    try { for (const r of await list('school')) if (r.k === 'school') { const v = open(r.v); setSchool(v); } } catch {}
   }, 10 * 60_000).unref?.();
   for (const r of await list('labels').catch(() => [])) if (r.k === 'labels') { Object.assign(labels, open(r.v)); hadLabels = true; }
   for (const r of await list('people').catch(() => [])) if (r.k === 'people') Object.assign(people, open(r.v));

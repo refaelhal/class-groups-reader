@@ -20,6 +20,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, createCipheriv, publicEncrypt, createHash, constants as cryptoC } from 'node:crypto';
 import { wakeAdd, wakeHello } from './wake.mjs';
 import { startCal } from './cal.mjs';
+import { showMedia } from './show.mjs';
 
 const MODE = process.env.MODE || 'run';
 const RUN_MS = (Number(process.env.RUN_MINUTES) || 20) * 60_000;
@@ -381,6 +382,12 @@ async function media(m, rec, key, body, old = false) {
     // 'ריכוז בגרויות' PDF, over the database's 1 MB, was lost).
     if (!SERVER && buf.length <= 40_000_000 && !skip.has(rec.chat)) { copyMedia.push({ key: 'media:' + key.slice(4), mime: body.mimetype || '', name: rec.fileName || '', b64: buf.toString('base64') }); copyDirty = true; }
   }
+  // 16 Dec (his "Yes" in the school-tracker channel): Claude must SEE new school photos and videos, not only know one
+  // was sent. The photo (or 4 frames of a video) goes to the private photo-store issue first (show.mjs), so the
+  // message's wake comment, sent after this, already lists where it is. A video's sound is transcribed like a voice note.
+  const fresh = SERVER && MODE === 'run' && !old && !rec.fromMe && keep.has(rec.chat);
+  if (fresh && (rec.type === 'image' || rec.type === 'video' || (rec.type === 'document' && /^image\//.test(body.mimetype || '')))) await showMedia(rec, 'media:' + key.slice(4), buf, body.mimetype || '');
+  if (fresh && rec.type === 'video' && buf.length <= 25_000_000) rec.transcript = (await transcribe(buf).catch(() => '')) || undefined;
   keepCopy(rec); // again, now with the transcript / media key (the later copy wins when read)
   pending.set(key, rec);
 }

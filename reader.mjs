@@ -59,6 +59,8 @@ if (SUPERVISOR) {
   const { startDbServer } = await import('./dbserver.mjs');
   try { startDbServer({ appKey: (process.env.APP_KEY || '').trim(), appUrl: BASE, file: process.env.DB_FILE || '/home/wa/app.sqlite' }); }
   catch (e) { console.log('[db] failed to start: ' + e.message); }
+  try { (await import('./vault.mjs')).startVault({ appKey: (process.env.APP_KEY || '').trim(), appUrl: BASE }); }
+  catch (e) { console.log('[vault] failed to start: ' + e.message); }
   let child = null;
   process.once('exit', () => { try { child?.kill(); } catch {} });
   const runReader = () => {

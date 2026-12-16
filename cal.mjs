@@ -6,7 +6,7 @@
 // Only his two school calendars can be touched. Repeating events are never changed. Values are never logged.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { vaultSecrets } from './vault.mjs';
+import { vaultSecrets, vaultAdd } from './vault.mjs';
 
 const REPO = process.env.WAKE_REPO || 'refaelhal/school-tracker';
 const PR = Number(process.env.WAKE_PR || 293);
@@ -15,6 +15,8 @@ const ALLOWED = ['School', 'שיעורים בבית ספר'];
 const STATE = (process.env.WA_DIR || '/tmp') + '/cal-seen.json';
 const IN = '<!-- school-cal v1 -->';
 const OUT = '<!-- school-cal-done v1 -->';
+const BOX = '<!-- school-vault-box v1 -->';      // a locked secret from school-tracker's wa-vault workflow
+const BOX_DONE = '<!-- school-vault-done v1 -->'; // our answer: names only
 
 // ---------- time (his times are Israel local, written to iCloud as UTC) ----------
 const il = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -200,12 +202,24 @@ async function handle(c) {
   await answer(`request ${c.id}${req.id ? ' (' + req.id + ')' : ''}\n\`\`\`json\n${JSON.stringify(res, null, 1).slice(0, 60000)}\n\`\`\``);
 }
 
+async function openBoxComment(c) {
+  let names = [];
+  try {
+    const m = /```(?:json)?\s*([\s\S]*?)```/.exec(c.body);
+    names = vaultAdd(JSON.parse(m ? m[1] : ''));
+    console.log('[vault] saved from pull request: ' + names.join(', '));
+  } catch (e) { console.log('[vault] box ' + c.id + ': ' + e.message); }
+  await gh(`/issues/comments/${c.id}`, { method: 'DELETE' }).catch(() => {}); // the locked box is not needed once opened
+  const have = Object.keys(vaultSecrets());
+  await gh(`/issues/${PR}/comments`, { method: 'POST', body: JSON.stringify({ body: `${BOX_DONE}\n${names.length ? 'Saved: ' + names.join(', ') : 'Could not open the box ' + c.id}. Server now holds: ${have.join(', ') || 'nothing'}. Not a school message.` }) }).catch(() => {});
+}
+
 async function poll() {
   const s = vaultSecrets();
   token = (s.WAKE_GH_TOKEN || '').trim();
+  if (!token) return;
   const email = (s.ICLOUD_EMAIL || '').trim(), pass = (s.ICLOUD_APP_PASSWORD || '').trim();
-  if (!token || !email || !pass) return;
-  auth = 'Basic ' + Buffer.from(email + ':' + pass).toString('base64');
+  auth = email && pass ? 'Basic ' + Buffer.from(email + ':' + pass).toString('base64') : '';
   if (!since) { since = new Date().toISOString(); lastId = 0; save(); } // first look ever: start from now, never replay old requests
   const r = await gh(`/issues/${PR}/comments?per_page=100&since=${encodeURIComponent(since)}`, { headers: etag ? { 'if-none-match': etag } : {} });
   if (r.status === 304 || !r.ok) return;
@@ -214,7 +228,12 @@ async function poll() {
   for (const c of list) {
     if (c.id <= lastId || c.created_at < since) continue;
     lastId = c.id;
-    if (c.user?.login === OWNER && c.body?.startsWith(IN)) await handle(c);
+    const who = c.user?.login;
+    if ((who === OWNER || who === 'github-actions[bot]') && c.body?.startsWith(BOX)) await openBoxComment(c);
+    else if (who === OWNER && c.body?.startsWith(IN)) {
+      if (!auth) await answer(`request ${c.id}: the server does not hold the iCloud password yet, nothing changed`);
+      else await handle(c);
+    }
   }
   if (list.length) { const newest = list.map((c) => c.created_at).sort().pop(); if (newest > since) { since = newest; etag = ''; } }
   save();

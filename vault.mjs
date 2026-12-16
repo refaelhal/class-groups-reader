@@ -25,6 +25,27 @@ export function openBox(box, privatePem) {
   return JSON.parse(Buffer.concat([d.update(Buffer.from(box.ct, 'base64')), d.final()]).toString('utf8'));
 }
 
+/** Makes the key pair once (private half never leaves this server) and returns the public half as PEM. */
+export function vaultPublicKey() {
+  mkdirSync(DIR, { recursive: true, mode: 0o700 });
+  if (!existsSync(DIR + '/key.pem')) {
+    const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 3072, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+    writeFileSync(DIR + '/key.pem', privateKey, { mode: 0o600 });
+    writeFileSync(DIR + '/pub.pem', publicKey);
+    console.log('[vault] new key pair made');
+  }
+  return readFileSync(DIR + '/pub.pem', 'utf8');
+}
+
+/** 16 Dec 21:35: the same handoff through pull request #293, with no app or tunnel in between.
+ *  Saves the opened values and returns their NAMES only. */
+export function vaultAdd(box) {
+  vaultPublicKey();
+  const add = openBox(box, readFileSync(DIR + '/key.pem', 'utf8'));
+  writeFileSync(DIR + '/secrets.json', JSON.stringify({ ...vaultSecrets(), ...add }), { mode: 0o600 });
+  return Object.keys(add);
+}
+
 export function startVault({ appKey, appUrl }) {
   if (!appKey) return;
   const call = async (path, init = {}) => {
@@ -37,13 +58,7 @@ export function startVault({ appKey, appUrl }) {
     items: [{ k: 'vault-pub', v: JSON.stringify({ pem: readFileSync(DIR + '/pub.pem', 'utf8'), have: Object.keys(vaultSecrets()), at: new Date().toISOString() }) }], del,
   }) });
 
-  mkdirSync(DIR, { recursive: true, mode: 0o700 });
-  if (!existsSync(DIR + '/key.pem')) {
-    const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 3072, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
-    writeFileSync(DIR + '/key.pem', privateKey, { mode: 0o600 });
-    writeFileSync(DIR + '/pub.pem', publicKey);
-    console.log('[vault] new key pair made');
-  }
+  vaultPublicKey();
   let published = false;
   const tick = async () => {
     try {

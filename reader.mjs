@@ -236,6 +236,7 @@ function take(m, live = false) {
   const secret = m.message?.messageContextInfo?.messageSecret || msg.messageContextInfo?.messageSecret;
   if (rec.poll && secret && !polls[m.key.id]) savePoll(m.key.id, { chat, ts: rec.ts, title: text, options: rec.poll, secret: Buffer.from(secret).toString('base64'), creators: [author, authorAlt].filter(Boolean) });
   if (!live) return; // 17 Dec: history is not copied any more; only new messages matter
+  if (keep.has(chat)) noteLast(chat, m, rec.ts);
   // 17 Dec (his "Make all six"): the alert goes out at once; a photo, video, voice note or file follows with its details
   // (picture saved for Claude, transcript, file text) as a second note once they are ready.
   wake(rec);
@@ -303,13 +304,10 @@ async function media(m, rec, key, body) {
   // reuploadRequest: when the file's link on WhatsApp's servers expired (old messages), his phone uploads it again.
   // Baileys 7.0.0 checks error.status, but its own 'Failed to fetch stream' error carries output.statusCode, so its
   // reupload never fired (12 Dec: the 29.9 test board failed). Ask the phone ourselves, then download again.
-  const get = () => downloadMediaMessage(m, 'buffer', {});
-  const buf = await get().catch(async (e) => {
-    const code = e?.output?.statusCode ?? e?.status;
-    if (![403, 404, 410].includes(code) || !curSock) throw e;
-    await curSock.updateMediaMessage(m); // his phone uploads the file again and the message gets the new link
-    return get();
-  });
+  const buf = await download(m);
+  // 17 Dec (his "attach the file to the event"): a school file, photo or video is kept on the server's disk for a while,
+  // so Claude can attach it to the test's calendar event (cal.mjs attachMsg). Nothing else reads these copies.
+  if (SERVER && MODE === 'run' && !rec.fromMe && keep.has(rec.chat) && ['document', 'image', 'video'].includes(rec.type)) keepFile(rec.chat, rec.id, buf, { name: rec.fileName || '', mime: body.mimetype || '', from: rec.from || '', ts: rec.ts });
   // 17 Dec: the file is no longer copied to the server database; Claude gets the transcript / file text / pictures.
   if (rec.type === 'audio') {
     rec.transcript = await transcribe(buf).catch(() => '');
@@ -326,6 +324,115 @@ async function media(m, rec, key, body) {
   if (fresh && rec.type === 'video' && buf.length <= 25_000_000) rec.transcript = (await transcribe(buf).catch(() => '')) || undefined;
   return rec;
 }
+
+async function download(m) {
+  const get = () => downloadMediaMessage(m, 'buffer', {});
+  return get().catch(async (e) => {
+    const code = e?.output?.statusCode ?? e?.status;
+    if (![403, 404, 410].includes(code) || !curSock) throw e;
+    await curSock.updateMediaMessage(m); // his phone uploads the file again and the message gets the new link
+    return get();
+  });
+}
+
+// ---------- school files for the calendar (17 Dec, his "attach the file to the event") ----------
+// New school files are kept in WA_DIR/files for 30 days (at most 400 MB, oldest first out). Older files come from the
+// old database (media:<chat>:<id>, saved before 17 Dec), and a file neither has is asked from his phone again.
+const FILES = DIR + '/files', FILE_DAYS = 30, FILE_CAP = 400_000_000;
+const fileId = (chat, id) => createHash('sha256').update(chat + ':' + id).digest('hex').slice(0, 32);
+function pruneFiles() {
+  let all = [];
+  try { all = readdirSync(FILES).filter((f) => f.endsWith('.json')).map((f) => { try { return { f: f.slice(0, -5), ...JSON.parse(readFileSync(FILES + '/' + f, 'utf8')) }; } catch { return { f: f.slice(0, -5), savedAt: 0, size: 0 }; } }); } catch { return; }
+  all.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+  let total = 0;
+  for (const x of all) {
+    total += x.size || 0;
+    if ((x.savedAt || 0) < Date.now() - FILE_DAYS * 86400_000 || total > FILE_CAP) { rmSync(FILES + '/' + x.f + '.json', { force: true }); rmSync(FILES + '/' + x.f + '.bin', { force: true }); }
+  }
+}
+function keepFile(chat, id, buf, meta) {
+  try {
+    mkdirSync(FILES, { recursive: true, mode: 0o700 });
+    const f = FILES + '/' + fileId(chat, id);
+    writeFileSync(f + '.bin', buf, { mode: 0o600 });
+    writeFileSync(f + '.json', JSON.stringify({ ...meta, chat, id, size: buf.length, savedAt: Date.now() }), { mode: 0o600 });
+    pruneFiles();
+  } catch (e) { console.log('[files] keep: ' + e.message); }
+}
+function savedFile(chat, id) {
+  const f = FILES + '/' + fileId(chat, id);
+  try { const meta = JSON.parse(readFileSync(f + '.json', 'utf8')); return { ...meta, buf: readFileSync(f + '.bin'), from: 'disk' }; } catch { return null; }
+}
+function dbFile(chat, id) {
+  if (!SERVER) return null;
+  const s = store(), one = s.db.prepare('SELECT v FROM wa WHERE k = ?');
+  const row = one.get(`media:${chat}:${id}`);
+  if (!row) return null;
+  const v = open(row.v);
+  let b64 = v.b64 || '';
+  if (!b64 && v.parts) { for (let i = 0; i < v.parts; i++) { const p = one.get(`media:${chat}:${id}.p${i}`); if (!p) return null; b64 += open(p.v).b64; } }
+  if (!b64) return null;
+  let rec = {};
+  try { const r = one.get(`msg:${chat}:${id}`); if (r) rec = open(r.v); } catch {}
+  return { name: v.name || rec.fileName || '', mime: v.mime || '', from: rec.from || '', ts: rec.ts, buf: Buffer.from(b64, 'base64'), source: 'database' };
+}
+// The newest message of each school chat, so his phone can be asked for the messages before it.
+const LAST_FILE = DIR + '/last-keys.json';
+let lastKey = {};
+try { lastKey = JSON.parse(readFileSync(LAST_FILE, 'utf8')); } catch {}
+function noteLast(chat, m, ts) {
+  if ((lastKey[chat]?.ts || 0) > ts) return;
+  lastKey[chat] = { id: m.key.id, fromMe: !!m.key.fromMe, participant: m.key.participant || undefined, ts };
+  if (SERVER) try { writeFileSync(LAST_FILE, JSON.stringify(lastKey), { mode: 0o600 }); } catch {}
+}
+const asked = new Map(), askedLate = new Map(); // id -> waiter; ids asked in the last 10 min (a late answer is not a new message)
+function catchAsked(m) {
+  const id = m?.key?.id;
+  if (!id) return false;
+  const w = asked.get(id);
+  if (w && m.key.remoteJid === w.chat && m.message) { w.done(m); return true; }
+  return (askedLate.get(id) || 0) > Date.now() - 600_000;
+}
+function askPhone(chat, id, hint = {}) {
+  return new Promise((ok) => {
+    const t = setTimeout(() => { asked.delete(id); ok(null); }, 30_000);
+    asked.set(id, { chat, done: (m) => { clearTimeout(t); asked.delete(id); ok(m); } });
+    askedLate.set(id, Date.now());
+    for (const [k, at] of askedLate) if (at < Date.now() - 600_000) askedLate.delete(k);
+    (async () => {
+      try { await curSock.requestPlaceholderResend({ remoteJid: chat, id, fromMe: !!hint.fromMe, ...(hint.participant ? { participant: hint.participant } : {}) }); } catch (e) { console.log('[files] resend ask: ' + e.message); }
+      const a = hint.anchor || lastKey[chat];
+      if (a && a.id !== id) {
+        try { await curSock.fetchMessageHistory(50, { remoteJid: chat, id: a.id, fromMe: !!a.fromMe, ...(a.participant ? { participant: a.participant } : {}) }, Number(a.ts) * 1000); } catch (e) { console.log('[files] history ask: ' + e.message); }
+      }
+    })();
+  });
+}
+function mediaBody(m) {
+  let msg = m.message || {};
+  if (msg.ephemeralMessage) msg = msg.ephemeralMessage.message || {};
+  if (msg.viewOnceMessage) msg = msg.viewOnceMessage.message || {};
+  if (msg.viewOnceMessageV2) msg = msg.viewOnceMessageV2.message || {};
+  if (msg.documentWithCaptionMessage) msg = msg.documentWithCaptionMessage.message || {};
+  const k = ['documentMessage', 'imageMessage', 'videoMessage', 'audioMessage'].find((x) => msg[x]);
+  return k ? msg[k] : null;
+}
+// Used by cal.mjs: the bytes of a school file (from disk, the old database, or his phone again).
+export async function fileFor(chat, id, hint = {}) {
+  if (!keep.has(chat)) throw new Error('not one of the school chats');
+  const have = savedFile(chat, id) || dbFile(chat, id);
+  if (have) return have;
+  if (!curSock) throw new Error('WhatsApp is not connected right now');
+  const m = await askPhone(chat, id, hint);
+  if (!m) throw new Error('his phone did not send this message again (it can work once a newer message arrives in that chat)');
+  const body = mediaBody(m);
+  if (!body) throw new Error('that message has no file');
+  const buf = await download(m);
+  const meta = { name: body.fileName || '', mime: body.mimetype || '', from: m.pushName || '', ts: Number(m.messageTimestamp) || 0 };
+  keepFile(chat, id, buf, meta);
+  return { ...meta, buf, source: 'phone' };
+}
+function schoolChats() { return { keep: [...keep], names: Object.fromEntries([...keep].map((j) => [j, groups[j]?.name || ''])) }; }
 
 let saved = 0;
 async function flush() {
@@ -412,7 +519,7 @@ function connect() {
     if (u.connection === 'open') {
       everOpen = true; isOpen = true; lastBeat = Date.now();
       console.log('Connected');
-      if (SERVER && MODE === 'run') { wakeHello(); startCal(); } // once per start: tells Claude the server is up and the wake path works
+      if (SERVER && MODE === 'run') { wakeHello(); startCal({ getFile: fileFor, rows: list, school: schoolChats }); } // once per start: tells Claude the server is up and the wake path works
       try {
         const all = await sock.groupFetchAllParticipating();
         for (const [jid, g] of Object.entries(all)) {
@@ -454,11 +561,11 @@ function connect() {
   sock.ev.on('messaging-history.set', ({ chats, contacts, messages, syncType }) => {
     contactNames(contacts || []);
     for (const c of chats || []) if (c.id && c.name && !groups[c.id]?.name) { groups[c.id] = { ...groups[c.id], name: c.name, kind: isJidGroup(c.id) ? 'group' : 'dm' }; groupsDirty = true; }
-    for (const m of messages || []) take(m); // only his poll secrets and names come from history; nothing is alerted
+    for (const m of messages || []) if (!catchAsked(m)) take(m); // only his poll secrets and names come from history; nothing is alerted
   });
   // An edit can also arrive as an update of the original message (same id scheme as above, so it is saved once).
   sock.ev.on('messages.update', (ups) => { for (const u of ups) { const em = u.update?.message; if (u.key && (em?.editedMessage || em?.protocolMessage?.editedMessage)) { try { take({ key: u.key, message: em, messageTimestamp: Math.floor(Date.now() / 1000) }, true); } catch (e) { console.log('edit update: ' + e.message); } } } });
-  sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of messages) take(m, type === 'notify'); });
+  sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of messages) if (!catchAsked(m)) take(m, type === 'notify'); });
   return sock;
 }
 let sock = connect();

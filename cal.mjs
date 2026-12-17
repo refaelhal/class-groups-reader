@@ -94,9 +94,9 @@ async function calUrl(name) {
   if (!u) { cals = null; throw new Error(`calendar "${name}" not found in iCloud`); }
   return u;
 }
-async function eventsOn(name, date) { // raw events of one Israel day in one calendar: [{href, etag, ics, ev}]
+async function eventsOn(name, date, to) { // raw events of one Israel day (or date..to) in one calendar: [{href, etag, ics, ev}]
   const url = await calUrl(name);
-  const [a, b] = dayRange(date);
+  const a = dayRange(date)[0], b = dayRange(to || date)[1];
   const q = `<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="${utc(a)}" end="${utc(b)}"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>`;
   const r = await dav(url, 'REPORT', { depth: 1, body: q, headers: { 'content-type': 'application/xml; charset=utf-8' } });
   if (r.status !== 207 && !r.ok) throw new Error('iCloud search failed (' + r.status + ')');
@@ -115,7 +115,94 @@ function describe(e, full) {
   return { title: summary(e), start: readWhen(prop(e.ev, 'DTSTART')), end: readWhen(prop(e.ev, 'DTEND')), uid: prop(e.ev, 'UID')?.value || '',
     repeats: !!prop(e.ev, 'RRULE') || /RECURRENCE-ID/.test(e.ev) || (e.ics.match(/BEGIN:VEVENT/g) || []).length > 1,
     notes: unesc(prop(e.ev, 'DESCRIPTION')?.value || '').slice(0, full ? 20000 : 400), extra: e.ev.split(/\r?\n/).map((l) => l.split(/[;:]/)[0]).filter((k) => k.startsWith('X-')),
-    attachments: (e.ev.match(/^ATTACH[;:]/gm) || []).length };
+    attachments: (e.ev.match(/^ATTACH[;:]/gm) || []).length, files: attachNames(e.ev) };
+}
+function attachNames(ev) {
+  return ev.split(/\r?\n/).filter((l) => /^ATTACH[;:]/.test(l)).map((l) => {
+    const params = l.slice(0, l.search(/:(?=[^"]*("[^"]*"[^"]*)*$)/));
+    const v = (/(?:FILENAME|X-APPLE-FILENAME)=("?)([^";:]+)\1/i.exec(params) || [])[2] || '';
+    try { return decodeURIComponent(v); } catch { return v; }
+  });
+}
+// 17 Dec (his "attach the file to the event"): a school file from WhatsApp becomes a real attachment of the event
+// (iCloud managed attachment, the same kind the math event's files are), then the event is read again to check it.
+const EXT = { 'application/pdf': 'pdf', 'image/jpeg': 'jpg', 'image/png': 'png', 'video/mp4': 'mp4', 'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx', 'application/msword': 'doc', 'application/vnd.ms-powerpoint': 'ppt', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx' };
+function dispositions(name, mime) {
+  const ext = (/\.([A-Za-z0-9]{1,5})$/.exec(name || '') || [])[1] || EXT[(mime || '').split(';')[0]] || 'bin';
+  const base = String(name || '').replace(/\.[A-Za-z0-9]{1,5}$/, '').replace(/["\\\/\r\n]+/g, ' ').replace(/ {2,}/g, ' ').trim().slice(0, 100) || 'file';
+  const ascii = base.replace(/[^A-Za-z0-9._ (),-]+/g, '-').replace(/-{2,}/g, '-').replace(/^[- ]+|[- ]+$/g, '') || 'file';
+  const out = [];
+  if (!/^[ -~]*$/.test(base)) out.push(`attachment; filename="${Buffer.from(base + '.' + ext, 'utf8').toString('latin1')}"`, `attachment; filename*=UTF-8''${encodeURIComponent(base + '.' + ext)}`);
+  out.push(`attachment; filename="${ascii}.${ext}"`);
+  return out;
+}
+let hooks = {};
+const msgRef = (k) => { const m = /^msg:(.+@[a-z.]+):([^:]+)$/.exec(String(k || '')); if (!m) throw new Error('bad message key "' + k + '" (use msg:<chat>:<id>)'); return { chat: m[1], id: m[2] }; };
+async function attachMsgs(href, list) {
+  if (!hooks.getFile) throw new Error('the WhatsApp reader is not connected to the calendar yet');
+  const out = [];
+  for (const a of list) {
+    const { chat, id } = msgRef(a.msg);
+    const f = await hooks.getFile(chat, id, a);
+    const name = a.name || f.name || 'file';
+    const g0 = await dav(href, 'GET');
+    const before = attachNames(unfold(await g0.text()));
+    if (before.includes(name) || before.includes(name.replace(/\.[A-Za-z0-9]{1,5}$/, ''))) { out.push({ name, already: true }); continue; }
+    if (f.buf.length > 19_000_000) throw new Error(`"${name}" is ${Math.round(f.buf.length / 1e6)} MB, over iCloud's limit for one event`);
+    let r = null, err = '';
+    for (const disp of dispositions(name, f.mime)) {
+      try { r = await dav(href + '?action=attachment-add', 'POST', { body: f.buf, headers: { 'content-type': (f.mime || 'application/octet-stream').split(';')[0], 'content-disposition': disp } }); } catch (e) { err = e.message; r = null; continue; }
+      if (r.ok) break;
+      err = r.status + ' ' + (await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 120);
+    }
+    if (!r?.ok) throw new Error(`iCloud refused the file "${name}" (${err})`);
+    out.push({ name, bytes: f.buf.length, source: f.source });
+  }
+  const g = await dav(href, 'GET');
+  const names = attachNames(unfold(await g.text()));
+  return { added: out, files: names };
+}
+// 17 Dec (his "go over all the tests and find what's needed in the groups"): read the school messages the old database
+// kept (saved until the morning of 17 Dec), filtered by chat, time and words. Read-only; values are never logged.
+async function readMsgs(o) {
+  if (!hooks.rows) throw new Error('message history is not available');
+  const sc = hooks.school();
+  const chats = (o.chats && o.chats.length) ? o.chats : sc.keep;
+  const t = (x, end) => x ? ilToUtc(/^\d{4}-\d{2}-\d{2}$/.test(x) ? x + (end ? ' 23:59' : ' 00:00') : x).getTime() / 1000 : null;
+  const since = t(o.since), until = t(o.until, true);
+  const words = (o.q || []).map(norm).filter(Boolean);
+  const all = [];
+  for (const chat of chats) {
+    if (!sc.keep.includes(chat)) continue;
+    for (const r of await hooks.rows(`msg:${chat}:`)) {
+      let m; try { m = JSON.parse(r.v); } catch { continue; }
+      if (!m || (since && m.ts < since) || (until && m.ts > until)) continue;
+      if (o.fromMe === false && m.fromMe) continue;
+      const hay = norm([m.text, m.fileName, m.docText, m.transcript, m.quoted].filter(Boolean).join(' '));
+      if (words.length && !words.some((w) => hay.includes(w))) continue;
+      if (o.types && !o.types.includes(m.type)) continue;
+      all.push({ chat, m });
+    }
+  }
+  all.sort((a, b) => a.m.ts - b.m.ts);
+  const max = o.max || 500, doc = o.doc ?? 300, budget = o.budget || 38000;
+  const out = []; let used = 0, i = o.offset || 0;
+  for (; i < all.length; i++) {
+    const { chat, m } = all[i];
+    const x = { k: `msg:${chat}:${m.id}`, c: (sc.names[chat] || '').slice(0, 30), t: ilText(new Date(m.ts * 1000)), f: m.fromMe ? 'me' : (m.from || ''), ty: m.type,
+      x: String(m.text || '').slice(0, max) };
+    if (m.fileName) x.fn = m.fileName;
+    if (m.media) x.file = 1;
+    if (m.mediaTooBig) x.big = 1;
+    if (m.quoted) x.q = String(m.quoted).slice(0, 120);
+    if (doc && m.docText) x.d = String(m.docText).slice(0, doc);
+    if (doc && m.transcript) x.tr = String(m.transcript).slice(0, doc);
+    const n = JSON.stringify(x).length;
+    if (used + n > budget && out.length) break;
+    used += n; out.push(x);
+  }
+  return { total: all.length, from: o.offset || 0, count: out.length, next: i < all.length ? i : null, msgs: out };
 }
 // 17 Dec (his "check the group and the calendar for the files"): read-only, returns the text of an event's attached files.
 function fileText(buf, name) {
@@ -171,8 +258,15 @@ const wrap = (ev) => ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//wa-reader//sc
 
 async function run(o) {
   if (o.op === 'find') {
-    if (o.title || o.uid) { const e = await findOne(o); return o.files ? { ...describe(e, o.full), files: await attachTexts(e.ev) } : describe(e, o.full); }
-    return { events: (await eventsOn(o.calendar, o.date)).map((e) => describe(e, o.full)) };
+    if (o.title || o.uid) { const e = await findOne(o); return o.files ? { ...describe(e, o.full), fileTexts: await attachTexts(e.ev) } : describe(e, o.full); }
+    return { events: (await eventsOn(o.calendar, o.date, o.to)).map((e) => ({ ...describe(e, o.full), ...(o.to ? { date: readWhen(prop(e.ev, 'DTSTART'))?.slice(0, 10) } : {}) })) };
+  }
+  if (o.op === 'chats') { const sc = hooks.school ? hooks.school() : { keep: [], names: {} }; return { chats: sc.keep.map((j) => ({ jid: j, name: sc.names[j] })) }; }
+  if (o.op === 'msgs') return readMsgs(o);
+  if (o.op === 'file') { // the full text of one school file (read-only)
+    const { chat, id } = msgRef(o.msg);
+    const f = await hooks.getFile(chat, id, o);
+    return { name: f.name, mime: f.mime, bytes: f.buf.length, source: f.source, text: (await fileText(f.buf, f.name)).slice(o.offset || 0, (o.offset || 0) + (o.budget || 40000)) };
   }
   if (o.op === 'add') {
     if (!o.title || !o.start) throw new Error('add needs title and start');
@@ -219,7 +313,9 @@ async function run(o) {
     const r = await dav(e.href, 'PUT', { body, headers: { 'content-type': 'text/calendar; charset=utf-8', ...(e.etag ? { 'if-match': e.etag } : {}) } });
     if (!r.ok) throw new Error('iCloud refused the change (' + r.status + '): ' + (await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 200));
     const after = describe({ ev, ics: body });
-    return { edited: d.title, calendar: o.calendar, before: d.start + ' - ' + d.end, after: after.start + ' - ' + after.end, title: after.title, attachments: after.attachments, ...(s.attachFrom ? { copiedFiles: copied } : {}) };
+    const att = s.attachMsg && s.attachMsg.length ? await attachMsgs(e.href, s.attachMsg) : null;
+    return { edited: d.title, calendar: o.calendar, before: d.start + ' - ' + d.end, after: after.start + ' - ' + after.end, title: after.title,
+      attachments: att ? att.files.length : after.attachments, files: att ? att.files : after.files, ...(att ? { attached: att.added } : {}), ...(s.attachFrom ? { copiedFiles: copied } : {}) };
   }
   throw new Error('unknown op "' + o.op + '"');
 }
@@ -342,7 +438,8 @@ async function poll() {
 }
 
 let started = false;
-export function startCal() {
+export function startCal(h) {
+  if (h) hooks = h;
   if (started) return; started = true;
   try { ({ lastId = 0, since = '' } = JSON.parse(readFileSync(STATE, 'utf8'))); } catch {}
   let busy = false;
@@ -350,4 +447,4 @@ export function startCal() {
   tick(); setInterval(tick, 5_000); // 17 Dec: every 5 s (was 20); an unchanged answer (304) costs no GitHub calls
   console.log('[cal] watching for calendar requests');
 }
-export const _test = { lessonsFor, ilToUtc, fold, esc, setProp, times, wrap, run, describe };
+export const _test = { lessonsFor, ilToUtc, fold, esc, setProp, times, wrap, run, describe, setHooks: (h) => { hooks = h; }, dispositions, attachNames };

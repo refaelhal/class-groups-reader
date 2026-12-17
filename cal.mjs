@@ -4,8 +4,9 @@
 // pull request every 5 s (cheap: GitHub answers 304 when nothing is new, which doesn't count), makes the change in iCloud with his app
 // password (from the locked vault), and answers with a result comment (<!-- school-cal-done v1 -->), which wakes Claude.
 // Only his two school calendars can be touched. Repeating events are never changed. Values are never logged.
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { vaultSecrets, vaultAdd } from './vault.mjs';
 
 const REPO = process.env.WAKE_REPO || 'refaelhal/school-tracker';
@@ -116,6 +117,38 @@ function describe(e) {
     notes: unesc(prop(e.ev, 'DESCRIPTION')?.value || '').slice(0, 400), extra: e.ev.split(/\r?\n/).map((l) => l.split(/[;:]/)[0]).filter((k) => k.startsWith('X-')),
     attachments: (e.ev.match(/^ATTACH[;:]/gm) || []).length };
 }
+// 17 Dec (his "check the group and the calendar for the files"): read-only, returns the text of an event's attached files.
+function fileText(buf, name) {
+  const f = '/tmp/cal-att-' + randomUUID();
+  writeFileSync(f, buf);
+  return new Promise((ok) => {
+    const p = spawn('python3', ['doctext.py', f, name || ''], { stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, DOC_FULL: '1' } });
+    let out = ''; p.stdout.on('data', (d) => { out += d; });
+    const t = setTimeout(() => { p.kill(); }, 90_000);
+    p.on('close', () => { clearTimeout(t); rmSync(f, { force: true }); ok(out.trim()); });
+    p.on('error', () => { clearTimeout(t); rmSync(f, { force: true }); ok(''); });
+  });
+}
+async function attachTexts(ev) {
+  const out = [];
+  for (const line of ev.split(/\r?\n/).filter((l) => /^ATTACH[;:]/.test(l))) {
+    const i = line.search(/:(?=[^"]*("[^"]*"[^"]*)*$)/);
+    const params = line.slice(0, i), value = line.slice(i + 1).trim();
+    const name = (/(?:FILENAME|X-APPLE-FILENAME)=("?)([^";:]+)\1/i.exec(params) || [])[2] || '';
+    try {
+      let buf;
+      if (/VALUE=BINARY|ENCODING=BASE64/i.test(params)) buf = Buffer.from(value, 'base64');
+      else if (/^https:\/\//.test(value)) {
+        const host = new URL(value).hostname;
+        const r = await fetch(value, { headers: /(^|\.)icloud\.com$/.test(host) ? { authorization: auth } : {}, signal: AbortSignal.timeout(60_000) });
+        if (!r.ok) { out.push({ name, host, error: 'download refused (' + r.status + ')' }); continue; }
+        buf = Buffer.from(await r.arrayBuffer());
+      } else { out.push({ name, error: 'not a file link' }); continue; }
+      out.push({ name, bytes: buf.length, text: (await fileText(buf, name)).slice(0, 25000) });
+    } catch (e) { out.push({ name, error: e.message }); }
+  }
+  return out;
+}
 async function findOne(o) {
   const list = (await eventsOn(o.calendar, o.date)).filter((e) => (o.uid ? prop(e.ev, 'UID')?.value === o.uid : norm(summary(e)) === norm(o.title)));
   if (!list.length) throw new Error(`no event "${o.title || o.uid}" on ${o.date} in ${o.calendar}`);
@@ -138,7 +171,7 @@ const wrap = (ev) => ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//wa-reader//sc
 
 async function run(o) {
   if (o.op === 'find') {
-    if (o.title || o.uid) return describe(await findOne(o));
+    if (o.title || o.uid) { const e = await findOne(o); return o.files ? { ...describe(e), files: await attachTexts(e.ev) } : describe(e); }
     return { events: (await eventsOn(o.calendar, o.date)).map(describe) };
   }
   if (o.op === 'add') {

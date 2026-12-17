@@ -23,7 +23,9 @@ const KIND = { image: '📷 photo', video: '🎥 video', audio: '🎤 voice note
 // (followUp) brings the picture, transcript or file text when ready.
 const DETAILS = new Set(['image', 'video', 'audio', 'document']);
 function line(r) {
-  const head = `${r.followUp ? '↳ details for: ' : ''}**${r.chatName || r.chat}** · ${r.from || r.author || '?'} · ${hhmm(r.ts)}${r.edited ? ' · edited' : ''}`;
+  // 17 Dec (his words): his own messages come too, marked as his, so a reply to him is read with what he asked.
+  const who = r.fromMe ? '🙋 HIM (David, sent by him; context only)' : (r.from || r.author || '?');
+  const head = `${r.followUp ? '↳ details for: ' : ''}**${r.chatName || r.chat}** · ${who} · ${hhmm(r.ts)}${r.edited ? ' · edited' : ''}`;
   const out = [head];
   if (r.quoted && !r.followUp) out.push('> ' + clip(r.quoted, 300).replace(/\n/g, '\n> '));
   if (KIND[r.type]) out.push(`[${KIND[r.type]}${r.fileName ? ': ' + r.fileName : ''}${!r.followUp && DETAILS.has(r.type) ? ' · details follow' : ''}]`);
@@ -66,7 +68,7 @@ async function send() {
 
 /** Queue one new school message for Claude. Sent ~3 s later, together with any others that arrive meanwhile. */
 export function wakeAdd(rec) {
-  if (!rec || rec.fromMe || rec.type === 'vote') return;
+  if (!rec || rec.type === 'vote') return;
   queue.push(rec);
   if (!timer && !sending) timer = setTimeout(send, 3000);
 }

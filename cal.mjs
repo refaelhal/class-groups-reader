@@ -164,6 +164,48 @@ async function attachMsgs(href, list) {
   const names = attachNames(unfold(await g.text()));
   return { added: out, files: names };
 }
+// 17 Dec 14:30 (his "change the names of the files so I know by them"): rename an event's file. The bytes are read
+// back from iCloud, added again under the new name, and the old copy is taken off the event.
+async function fileBytes(params, value) {
+  if (/VALUE=BINARY|ENCODING=BASE64/i.test(params)) return Buffer.from(value, 'base64');
+  if (!/^https:\/\//.test(value)) throw new Error('not a file link');
+  const host = new URL(value).hostname;
+  const r = await fetch(value, { headers: /(^|\.)icloud\.com$/.test(host) ? { authorization: auth } : {}, signal: AbortSignal.timeout(60_000) });
+  if (!r.ok) throw new Error('download refused (' + r.status + ')');
+  return Buffer.from(await r.arrayBuffer());
+}
+const attachLines = (ics) => unfold(ics).split(/\r?\n/).filter((l) => /^ATTACH[;:]/.test(l));
+async function renameFiles(href, list) {
+  const out = [];
+  for (const { from, to } of list) {
+    const g = await dav(href, 'GET');
+    const ics = await g.text();
+    const old = attachLines(ics).find((l) => attachNames(l)[0] === from);
+    if (!old) { out.push({ from, error: 'no file with that name' }); continue; }
+    const i = old.search(/:(?=[^"]*("[^"]*"[^"]*)*$)/);
+    const params = old.slice(0, i), value = old.slice(i + 1).trim();
+    const mime = (/FMTTYPE=("?)([^";:]+)\1/i.exec(params) || [])[2] || 'application/octet-stream';
+    const buf = await fileBytes(params, value);
+    let r = null, err = '';
+    for (const disp of dispositions(to, mime)) {
+      try { r = await dav(href + '?action=attachment-add', 'POST', { body: buf, headers: { 'content-type': mime, 'content-disposition': disp } }); } catch (e) { err = e.message; r = null; continue; }
+      if (r.ok) break;
+      err = r.status + ' ' + (await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 120);
+    }
+    if (!r?.ok) { out.push({ from, error: 'iCloud refused the new name (' + err + ')' }); continue; }
+    const g2 = await dav(href, 'GET');
+    const ics2 = unfold(await g2.text());
+    const lines = ics2.split(/\r?\n/);
+    const k = lines.indexOf(old);
+    if (k < 0) { out.push({ from, to, warning: 'added under the new name, but the old copy was not found to take off' }); continue; }
+    lines.splice(k, 1);
+    const et = g2.headers.get('etag');
+    const p = await dav(href, 'PUT', { body: lines.filter(Boolean).map(fold).join('\r\n') + '\r\n', headers: { 'content-type': 'text/calendar; charset=utf-8', ...(et ? { 'if-match': et } : {}) } });
+    out.push(p.ok ? { from, to } : { from, to, warning: 'added under the new name, old copy still there (' + p.status + ')' });
+  }
+  const g = await dav(href, 'GET');
+  return { renamed: out, files: attachNames(unfold(await g.text())) };
+}
 // 17 Dec (his "go over all the tests and find what's needed in the groups"): read the school messages the old database
 // kept (saved until the morning of 17 Dec), filtered by chat, time and words. Read-only; values are never logged.
 async function readMsgs(o) {
@@ -299,12 +341,14 @@ async function run(o) {
     ev = times(ev, s.start, s.end);
     let copied = 0;
     let removed = 0;
-    if ((s.detach && s.detach.length) || s.detachGarbled) { // 17 Dec: take a wrong file off an event (e.g. one whose name came out garbled)
+    const seen = new Set();
+    if ((s.detach && s.detach.length) || s.detachGarbled || s.dedupe) { // 17 Dec: take a wrong file off an event (e.g. one whose name came out garbled)
       const want = new Set((s.detach || []).map(String));
       ev = ev.split(/\r?\n/).filter((l) => {
         if (!/^ATTACH[;:]/.test(l)) return true;
         const n = attachNames(l)[0] || '';
-        const drop = want.has(n) || (s.detachGarbled && /[\u0080-\u00ff]/.test(n));
+        const drop = want.has(n) || (s.detachGarbled && /[\u0080-\u00ff]/.test(n)) || (s.dedupe && seen.has(n));
+        seen.add(n);
         if (drop) removed++;
         return !drop;
       }).join('\r\n');
@@ -326,9 +370,10 @@ async function run(o) {
     const r = await dav(e.href, 'PUT', { body, headers: { 'content-type': 'text/calendar; charset=utf-8', ...(e.etag ? { 'if-match': e.etag } : {}) } });
     if (!r.ok) throw new Error('iCloud refused the change (' + r.status + '): ' + (await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 200));
     const after = describe({ ev, ics: body });
+    const ren = s.rename && s.rename.length ? await renameFiles(e.href, s.rename) : null;
     const att = s.attachMsg && s.attachMsg.length ? await attachMsgs(e.href, s.attachMsg) : null;
     return { edited: d.title, calendar: o.calendar, before: d.start + ' - ' + d.end, after: after.start + ' - ' + after.end, title: after.title,
-      attachments: att ? att.files.length : after.attachments, files: att ? att.files : after.files, ...(att ? { attached: att.added } : {}), ...(s.attachFrom ? { copiedFiles: copied } : {}), ...((s.detach || s.detachGarbled) ? { removedFiles: removed } : {}) };
+      attachments: att ? att.files.length : after.attachments, files: att ? att.files : after.files, ...(att ? { attached: att.added } : {}), ...(s.attachFrom ? { copiedFiles: copied } : {}), ...((s.detach || s.detachGarbled || s.dedupe) ? { removedFiles: removed } : {}), ...(ren ? { renamed: ren.renamed, files: att ? att.files : ren.files } : {}) };
   }
   throw new Error('unknown op "' + o.op + '"');
 }

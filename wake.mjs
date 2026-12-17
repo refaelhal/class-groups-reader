@@ -4,7 +4,7 @@
 // Claude in the channel in ~3 s; Claude judges it and alerts him. A burst (several messages in a few seconds) goes as
 // one comment. Only names of secrets are ever logged, never values. No key yet = nothing is sent (logged once).
 import { vaultSecrets, vaultPublicKey } from './vault.mjs';
-import { statfsSync, statSync } from 'node:fs';
+import { statfsSync, statSync, readdirSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { totalmem, freemem, arch, cpus } from 'node:os';
 
@@ -96,10 +96,22 @@ async function limitsNote(token) {
   out.push(await serverType());
   try { out.push(`Database: ${(statSync(process.env.DB_FILE || '/home/wa/app.sqlite').size / 1e6).toFixed(0)} MB`); } catch {}
   out.push(`Memory free: ${(freemem() / 1e6).toFixed(0)} of ${(totalmem() / 1e6).toFixed(0)} MB`);
+  out.push(`Memory guard (keep-active): ${guardRunning() ? 'still running' : 'gone'}`);
   try { execFileSync('python3', ['-c', 'import imageio_ffmpeg; imageio_ffmpeg.get_ffmpeg_exe()'], { timeout: 20_000, stdio: 'ignore' }); out.push('Video tool: ready'); } catch { out.push('Video tool: not installed yet'); }
   return out.join('\n');
 }
 // 17 Dec: which Oracle server type this is (from the server's own metadata), so the idle guard can be set right.
+// 17 Dec (his "Remove it anyway"): say whether the old root memory guard still runs, so its removal can be checked.
+function guardRunning() {
+  try {
+    for (const d of readdirSync('/proc')) {
+      if (!/^\d+$/.test(d)) continue;
+      try { if (readFileSync(`/proc/${d}/cmdline`, 'utf8').includes('keep-active.py')) return true; } catch {}
+    }
+  } catch {}
+  return false;
+}
+
 async function serverType() {
   try {
     const r = await fetch('http://169.254.169.254/opc/v2/instance/shape', { headers: { authorization: 'Bearer Oracle' }, signal: AbortSignal.timeout(5_000) });

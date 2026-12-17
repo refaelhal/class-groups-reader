@@ -133,7 +133,8 @@ function dispositions(name, mime) {
   const base = String(name || '').replace(/\.[A-Za-z0-9]{1,5}$/, '').replace(/["\\\/\r\n]+/g, ' ').replace(/ {2,}/g, ' ').trim().slice(0, 100) || 'file';
   const ascii = base.replace(/[^A-Za-z0-9._ (),-]+/g, '-').replace(/-{2,}/g, '-').replace(/^[- ]+|[- ]+$/g, '') || 'file';
   const out = [];
-  if (!/^[ -~]*$/.test(base)) out.push(`attachment; filename="${Buffer.from(base + '.' + ext, 'utf8').toString('latin1')}"`, `attachment; filename*=UTF-8''${encodeURIComponent(base + '.' + ext)}`);
+  // 17 Dec: the raw-UTF-8 form was accepted by iCloud but stored garbled (a Hebrew name became Ã—...), so it is no longer sent
+  if (!/^[ -~]*$/.test(base)) out.push(`attachment; filename*=UTF-8''${encodeURIComponent(base + '.' + ext)}`);
   out.push(`attachment; filename="${ascii}.${ext}"`);
   return out;
 }
@@ -297,6 +298,17 @@ async function run(o) {
     if (s.notes != null) ev = setProp(ev, 'DESCRIPTION', s.notes === '' ? null : fold('DESCRIPTION:' + esc(s.notes)));
     ev = times(ev, s.start, s.end);
     let copied = 0;
+    let removed = 0;
+    if ((s.detach && s.detach.length) || s.detachGarbled) { // 17 Dec: take a wrong file off an event (e.g. one whose name came out garbled)
+      const want = new Set((s.detach || []).map(String));
+      ev = ev.split(/\r?\n/).filter((l) => {
+        if (!/^ATTACH[;:]/.test(l)) return true;
+        const n = attachNames(l)[0] || '';
+        const drop = want.has(n) || (s.detachGarbled && /[\u0080-\u00ff]/.test(n));
+        if (drop) removed++;
+        return !drop;
+      }).join('\r\n');
+    }
     if (s.attachFrom) { // 17 Dec (his "merge the math test and the assignment ... and all the files"): copy another event's files onto this one
       const src = await findOne({ calendar: o.calendar, ...s.attachFrom });
       const have = new Set(ev.split(/\r?\n/).filter((l) => /^ATTACH[;:]/.test(l)));
@@ -316,7 +328,7 @@ async function run(o) {
     const after = describe({ ev, ics: body });
     const att = s.attachMsg && s.attachMsg.length ? await attachMsgs(e.href, s.attachMsg) : null;
     return { edited: d.title, calendar: o.calendar, before: d.start + ' - ' + d.end, after: after.start + ' - ' + after.end, title: after.title,
-      attachments: att ? att.files.length : after.attachments, files: att ? att.files : after.files, ...(att ? { attached: att.added } : {}), ...(s.attachFrom ? { copiedFiles: copied } : {}) };
+      attachments: att ? att.files.length : after.attachments, files: att ? att.files : after.files, ...(att ? { attached: att.added } : {}), ...(s.attachFrom ? { copiedFiles: copied } : {}), ...((s.detach || s.detachGarbled) ? { removedFiles: removed } : {}) };
   }
   throw new Error('unknown op "' + o.op + '"');
 }

@@ -253,7 +253,8 @@ function take(m, live = false) {
 let flushing = null;
 // 16 Dec (his "Yes" in the school-tracker channel): on the server, each new school message from someone else also goes to
 // Claude there (wake.mjs), with the voice-note transcript / file text once they are ready.
-function wake(rec) { if (SERVER && MODE === 'run' && !rec.fromMe && keep.has(rec.chat)) wakeAdd(rec); }
+// 17 Dec (his "you need to see what I send too"): his own messages in the school chats go too, marked as his (context only).
+function wake(rec) { if (SERVER && MODE === 'run' && keep.has(rec.chat)) wakeAdd(rec); }
 async function safeFlush() {
   while (flushing) await flushing.catch(() => {});
   flushing = flush();
@@ -600,7 +601,9 @@ function connect() {
   });
   // An edit can also arrive as an update of the original message (same id scheme as above, so it is saved once).
   sock.ev.on('messages.update', (ups) => { for (const u of ups) { const em = u.update?.message; if (u.key && (em?.editedMessage || em?.protocolMessage?.editedMessage)) { try { take({ key: u.key, message: em, messageTimestamp: Math.floor(Date.now() / 1000) }, true); } catch (e) { console.log('edit update: ' + e.message); } } } });
-  sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of messages) if (!catchAsked(m)) take(m, type === 'notify'); });
+  // His own messages sent from his phone can arrive as 'append'; a fresh one (under 5 min old) is new, not history.
+  const fresh = (m) => m.key?.fromMe && Number(m.messageTimestamp) > Date.now() / 1000 - 300;
+  sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of messages) if (!catchAsked(m)) take(m, type === 'notify' || fresh(m)); });
   return sock;
 }
 let sock = connect();

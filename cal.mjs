@@ -176,32 +176,27 @@ async function fileBytes(params, value) {
 }
 const attachLines = (ics) => unfold(ics).split(/\r?\n/).filter((l) => /^ATTACH[;:]/.test(l));
 async function renameFiles(href, list) {
+  // 17 Dec: iCloud keeps a Hebrew name sent in the upload header only as "UTF-8''..." or garbled, so the name is
+  // changed in the event itself: the file's FILENAME is rewritten and the event saved, the file stays where it is.
   const out = [];
   for (const { from, to } of list) {
     const g = await dav(href, 'GET');
-    const ics = await g.text();
-    const old = attachLines(ics).find((l) => attachNames(l)[0] === from);
-    if (!old) { out.push({ from, error: 'no file with that name' }); continue; }
+    const et = g.headers.get('etag');
+    const lines = unfold(await g.text()).split(/\r?\n/);
+    const k = lines.findIndex((l) => /^ATTACH[;:]/.test(l) && attachNames(l)[0] === from);
+    if (k < 0) { out.push({ from, error: 'no file with that name' }); continue; }
+    const old = lines[k];
     const i = old.search(/:(?=[^"]*("[^"]*"[^"]*)*$)/);
-    const params = old.slice(0, i), value = old.slice(i + 1).trim();
-    const mime = (/FMTTYPE=("?)([^";:]+)\1/i.exec(params) || [])[2] || 'application/octet-stream';
-    const buf = await fileBytes(params, value);
-    let r = null, err = '';
-    for (const disp of dispositions(to, mime)) {
-      try { r = await dav(href + '?action=attachment-add', 'POST', { body: buf, headers: { 'content-type': mime, 'content-disposition': disp } }); } catch (e) { err = e.message; r = null; continue; }
-      if (r.ok) break;
-      err = r.status + ' ' + (await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 120);
-    }
-    if (!r?.ok) { out.push({ from, error: 'iCloud refused the new name (' + err + ')' }); continue; }
-    const g2 = await dav(href, 'GET');
-    const ics2 = unfold(await g2.text());
-    const lines = ics2.split(/\r?\n/);
-    const k = lines.indexOf(old);
-    if (k < 0) { out.push({ from, to, warning: 'added under the new name, but the old copy was not found to take off' }); continue; }
-    lines.splice(k, 1);
-    const et = g2.headers.get('etag');
+    let params = old.slice(0, i);
+    const safe = String(to).replace(/["\\\r\n;:]+/g, ' ').trim();
+    if (/;(?:X-APPLE-)?FILENAME=/i.test(params)) params = params.replace(/;((?:X-APPLE-)?FILENAME)=("[^"]*"|[^;:]*)/gi, (_m, key) => `;${key}="${safe}"`);
+    else params += `;FILENAME="${safe}"`;
+    lines[k] = params + old.slice(i);
     const p = await dav(href, 'PUT', { body: lines.filter(Boolean).map(fold).join('\r\n') + '\r\n', headers: { 'content-type': 'text/calendar; charset=utf-8', ...(et ? { 'if-match': et } : {}) } });
-    out.push(p.ok ? { from, to } : { from, to, warning: 'added under the new name, old copy still there (' + p.status + ')' });
+    if (!p.ok) { out.push({ from, to, error: 'iCloud refused the change (' + p.status + ')' }); continue; }
+    const g2 = await dav(href, 'GET');
+    const now = attachNames(unfold(await g2.text()));
+    out.push(now.includes(safe) ? { from, to: safe } : { from, to: safe, error: 'iCloud put the old name back' });
   }
   const g = await dav(href, 'GET');
   return { renamed: out, files: attachNames(unfold(await g.text())) };

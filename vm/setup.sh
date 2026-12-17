@@ -28,7 +28,7 @@ Wants=network-online.target
 User=wa
 WorkingDirectory=/opt/wa-reader
 EnvironmentFile=/etc/wa-reader.env
-Environment=MODE=run WA_DIR=/var/lib/wa-reader RUN_MINUTES=360 PATH=/opt/wa-reader/.venv/bin:/usr/bin:/bin
+Environment=MODE=run WA_DIR=/var/lib/wa-reader PATH=/opt/wa-reader/.venv/bin:/usr/bin:/bin
 ExecStart=/usr/bin/node reader.mjs
 Restart=always
 RestartSec=60

@@ -6,7 +6,7 @@
 import { vaultSecrets, vaultPublicKey } from './vault.mjs';
 import { statfsSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { totalmem, freemem } from 'node:os';
+import { totalmem, freemem, arch, cpus } from 'node:os';
 
 const REPO = process.env.WAKE_REPO || 'refaelhal/school-tracker';
 const PR = Number(process.env.WAKE_PR || 293);
@@ -19,12 +19,15 @@ const clip = (s, n) => (s && s.length > n ? s.slice(0, n) + ' …' : s || '');
 const hhmm = (ts) => new Date(ts * 1000).toLocaleTimeString('en-GB', { timeZone: 'Asia/Jerusalem', hour: '2-digit', minute: '2-digit' });
 const KIND = { image: '📷 photo', video: '🎥 video', audio: '🎤 voice note', document: '📄 file', sticker: 'sticker', poll: '📊 poll' };
 
+// 17 Dec (his "Make all six"): a photo, video, voice note or file is sent at once ("details follow"); a second note
+// (followUp) brings the picture, transcript or file text when ready.
+const DETAILS = new Set(['image', 'video', 'audio', 'document']);
 function line(r) {
-  const head = `**${r.chatName || r.chat}** · ${r.from || r.author || '?'} · ${hhmm(r.ts)}${r.edited ? ' · edited' : ''}`;
+  const head = `${r.followUp ? '↳ details for: ' : ''}**${r.chatName || r.chat}** · ${r.from || r.author || '?'} · ${hhmm(r.ts)}${r.edited ? ' · edited' : ''}`;
   const out = [head];
-  if (r.quoted) out.push('> ' + clip(r.quoted, 300).replace(/\n/g, '\n> '));
-  if (KIND[r.type]) out.push(`[${KIND[r.type]}${r.fileName ? ': ' + r.fileName : ''}${r.media ? ' · ' + r.media : ''}${r.mediaTooBig ? ' · too big to store' : ''}]`);
-  if (r.text) out.push(clip(r.text, 3000));
+  if (r.quoted && !r.followUp) out.push('> ' + clip(r.quoted, 300).replace(/\n/g, '\n> '));
+  if (KIND[r.type]) out.push(`[${KIND[r.type]}${r.fileName ? ': ' + r.fileName : ''}${!r.followUp && DETAILS.has(r.type) ? ' · details follow' : ''}]`);
+  if (r.text && !r.followUp) out.push(clip(r.text, 3000));
   if (r.poll) out.push('options: ' + r.poll.join(' / '));
   if (r.transcript) out.push('transcript: ' + clip(r.transcript, 3000));
   if (r.transcribeFailed) out.push('(voice note could not be transcribed)');
@@ -90,10 +93,18 @@ async function limitsNote(token) {
     out.push(`GitHub calls left this hour: ${r.headers.get('x-ratelimit-remaining')}/${r.headers.get('x-ratelimit-limit')}`);
   } catch (e) { out.push('GitHub key expiry: could not check'); }
   try { const f = statfsSync(process.env.WA_DIR || '/tmp'); out.push(`Disk free: ${(f.bavail * f.bsize / 1e9).toFixed(1)} of ${(f.blocks * f.bsize / 1e9).toFixed(1)} GB`); } catch {}
+  out.push(await serverType());
   try { out.push(`Database: ${(statSync(process.env.DB_FILE || '/home/wa/app.sqlite').size / 1e6).toFixed(0)} MB`); } catch {}
   out.push(`Memory free: ${(freemem() / 1e6).toFixed(0)} of ${(totalmem() / 1e6).toFixed(0)} MB`);
   try { execFileSync('python3', ['-c', 'import imageio_ffmpeg; imageio_ffmpeg.get_ffmpeg_exe()'], { timeout: 20_000, stdio: 'ignore' }); out.push('Video tool: ready'); } catch { out.push('Video tool: not installed yet'); }
   return out.join('\n');
+}
+// 17 Dec: which Oracle server type this is (from the server's own metadata), so the idle guard can be set right.
+async function serverType() {
+  try {
+    const r = await fetch('http://169.254.169.254/opc/v2/instance/shape', { headers: { authorization: 'Bearer Oracle' }, signal: AbortSignal.timeout(5_000) });
+    return `Server type: ${(await r.text()).trim()} (${arch()}, ${cpus().length} CPU)`;
+  } catch { return `Server type: unknown (${arch()}, ${cpus().length} CPU)`; }
 }
 let helloSent = false;
 export async function wakeHello() {

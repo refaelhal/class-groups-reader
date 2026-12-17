@@ -1,7 +1,7 @@
 // Apple Calendar writer on the server (16 Dec, his "Yes" in the school-tracker channel to the calendar step).
 // Claude judges school messages in the channel and posts calendar changes as a comment on the never-merging
 // pull request refaelhal/school-tracker #293 (marker <!-- school-cal v1 --> + a JSON block). This server checks that
-// pull request every 20 s (cheap: GitHub answers 304 when nothing is new), makes the change in iCloud with his app
+// pull request every 5 s (cheap: GitHub answers 304 when nothing is new, which doesn't count), makes the change in iCloud with his app
 // password (from the locked vault), and answers with a result comment (<!-- school-cal-done v1 -->), which wakes Claude.
 // Only his two school calendars can be touched. Repeating events are never changed. Values are never logged.
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -307,7 +307,7 @@ export function startCal() {
   try { ({ lastId = 0, since = '' } = JSON.parse(readFileSync(STATE, 'utf8'))); } catch {}
   let busy = false;
   const tick = async () => { if (busy) return; busy = true; try { await poll(); } catch (e) { console.log('[cal] ' + e.message); } busy = false; };
-  tick(); setInterval(tick, 20_000);
+  tick(); setInterval(tick, 5_000); // 17 Dec: every 5 s (was 20); an unchanged answer (304) costs no GitHub calls
   console.log('[cal] watching for calendar requests');
 }
 export const _test = { lessonsFor, ilToUtc, fold, esc, setProp, times, wrap, run, describe };

@@ -1,14 +1,13 @@
-// Read-only WhatsApp reader for Rafael's class groups. Runs on GitHub Actions as a linked device
-// (like WhatsApp Web). It never sends messages and never shows "online". Since 15 Dec (his ask) it marks a school chat
-// as read once Claude handled its item (markReadDone), and tells the app when he read a chat himself (seenChat).
+// Read-only WhatsApp reader for the school chats, on his free Oracle server as a linked device (like WhatsApp Web).
+// It never sends messages and never shows "online". Each new school message goes to Claude at once (wake.mjs).
 // It reads every chat (groups and private chats) and WhatsApp Lists (e.g. "Beit Sefer"); Claude decides
 // which chats are school ones and keeps mainly those.
-// What it keeps (the linked-device session and the group messages) stays in a SQLite file on the server's own
-// disk (16 Dec 21:56, his rule "only Claude Duet, GitHub and Oracle": no Cloudflare app in between any more).
+// What it keeps (the linked-device session, names, the school list) stays in a SQLite file on the server's own disk.
+// 17 Dec (his "Make all six"): messages and files are no longer copied there, and the hourly history sweep is gone.
 // Nothing about messages or groups is ever printed, because this repo's logs are public.
 //
 // MODE=pair  PHONE=972...  -> asks WhatsApp for an 8-letter pairing code and posts it as this commit's status
-// MODE=run                 -> stays connected for RUN_MINUTES, saving new group messages every 20 s
+// MODE=run                 -> stays connected (on the server: until a crash or an update restarts it)
 import makeWASocket, { Browsers, DisconnectReason, useMultiFileAuthState, isJidGroup, fetchLatestWaWebVersion, downloadMediaMessage, decryptPollVote, jidNormalizedUser } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { gzipSync } from 'node:zlib';
@@ -23,7 +22,9 @@ import { startCal } from './cal.mjs';
 import { showMedia } from './show.mjs';
 
 const MODE = process.env.MODE || 'run';
-const RUN_MS = (Number(process.env.RUN_MINUTES) || 20) * 60_000;
+// 17 Dec (his "Make all six"): on the server the reader runs until it crashes or an update restarts it. The old
+// RUN_MINUTES end (from the GitHub Actions days; the server unit still says 360) restarted it every 6 hours.
+const RUN_MS = process.env.WA_DIR && (process.env.MODE || 'run') === 'run' ? Infinity : (Number(process.env.RUN_MINUTES) || 20) * 60_000;
 // SERVER mode (10 Dec, his choice "an always-on free server"): WA_DIR = a folder that survives restarts. The session
 // lives there and is read from the app only when that folder has no working sign-in; D1 keeps a backup copy.
 const DIR = process.env.WA_DIR || '/tmp/wa-auth';
@@ -146,7 +147,7 @@ function withLists() {
   return out;
 }
 const pending = new Map();
-let keep = new Set(); // the school chats (Claude's list): the backfill and the hourly sweep cover these
+let keep = new Set(); // the school chats (Claude's list): only these ever go to Claude
 // 16 Dec 21:20: after a restart the list comes from the app only once the new tunnel address is known (up to 5 min);
 // until then every chat was saved and one non-school message reached Claude. The last good list is now kept on the
 // server's disk and loaded first, and only chats on the list ever go to Claude.
@@ -189,7 +190,7 @@ function myVote(m, upd) {
   }
   return null;
 }
-function take(m, live = false, bf = null) {
+function take(m, live = false) {
   const chat = m.key?.remoteJid;
   if (!chat || chat.endsWith('@broadcast') || chat.endsWith('@newsletter') || !m.message || skip.has(chat)) return;
   // 16 Dec (his "Limit it" in the school-tracker channel): save ONLY the school chats on the list (keep), his own
@@ -218,9 +219,7 @@ function take(m, live = false, bf = null) {
     if (!v) return;
     const rec = { id: m.key.id, chat, chatName: groups[chat]?.name || '', from: '', author: '', fromMe: true, ts: Number(m.messageTimestamp) || Math.floor(Date.now() / 1000), type: 'vote',
       text: v.chosen.length ? 'הצבעתי: ' + v.chosen.join(' / ') : 'ביטלתי את ההצבעה', fileName: '', quoted: v.poll.title || '', poll: v.poll.options };
-    pending.set(`msg:${chat}:${m.key.id}`, rec);
-    if (live) soon();
-    return;
+    return; // 17 Dec: messages are no longer copied to the server database (nothing reads it)
   }
   const kind = Object.keys(msg).find((k) => TYPES[k]);
   if (!kind) return;
@@ -234,64 +233,23 @@ function take(m, live = false, bf = null) {
     fileName: body.fileName || '', quoted, poll: kind.startsWith('poll') ? (body.options || []).map((o) => o.optionName) : undefined,
   };
   const key = `msg:${chat}:${rec.id}`;
-  if (!rec.fromMe) { othersIds.set(m.key.id, chat); if (othersIds.size > 5000) othersIds.delete(othersIds.keys().next().value); }
   const secret = m.message?.messageContextInfo?.messageSecret || msg.messageContextInfo?.messageSecret;
   if (rec.poll && secret && !polls[m.key.id]) savePoll(m.key.id, { chat, ts: rec.ts, title: text, options: rec.poll, secret: Buffer.from(secret).toString('base64'), creators: [author, authorAlt].filter(Boolean) });
-  // 10 Dec: a re-pair pours in the WHOLE history of every chat (~55k rows in one go) and that used up the database's
-  // free daily limits. Old history is never needed: store only the last 4 days (covers an outage), the rest stays in
-  // the encrypted run copy.
-  if (!bf && !live && rec.ts < Date.now() / 1000 - 4 * 86400) return;
-  // 12 Dec (his words: Claude must be able to see every photo ever): photos/files/voice notes of live messages, and of
-  // old ones through the backfill/sweep below (an expired file is asked again from his phone: reuploadRequest).
-  const wantMedia = MEDIA_TYPES.has(rec.type) && (bf ? !bf.have.has('media:' + key.slice(4)) : live);
-  if (bf && !wantMedia && bf.known.has(key)) return; // the backfill re-saves only what is missing
-  if (wantMedia) {
-    const job = media(m, rec, key, body, !!bf).then(() => bf?.ok(rec), (e) => { bf?.fail(rec, e); pending.set(key, rec); }).finally(() => { inMedia.delete(job); soon(); if (live && !bf) wake(rec); }); // saved once the photo/voice note is handled
+  if (!live) return; // 17 Dec: history is not copied any more; only new messages matter
+  // 17 Dec (his "Make all six"): the alert goes out at once; a photo, video, voice note or file follows with its details
+  // (picture saved for Claude, transcript, file text) as a second note once they are ready.
+  wake(rec);
+  if (MEDIA_TYPES.has(rec.type) && !rec.fromMe && keep.has(chat)) {
+    // a file over 40 MB is not downloaded (the 1 GB server); Claude still gets the alert with its name
+    if (Number(body.fileLength || 0) > 40_000_000) { wake({ ...rec, followUp: true, showFailed: 'too big to download' }); return; }
+    const job = media(m, { ...rec }, key, body).then((full) => wake({ ...full, followUp: true }), (e) => { console.log('media failed: ' + e.message); wake({ ...rec, followUp: true, showFailed: 'could not download' }); }).finally(() => inMedia.delete(job));
     inMedia.add(job);
-    return job;
   }
-  pending.set(key, rec);
-  if (live) { soon(); wake(rec); }
 }
-// His rule 12 Dec 18:00: a new message must be judged the same second it arrives. A live message is saved ~1 s after
-// it comes in (a burst is sent together), not at the next 20 s save. The 20 s loop stays for history and retries.
-let soonTimer = null, flushing = null;
+let flushing = null;
 // 16 Dec (his "Yes" in the school-tracker channel): on the server, each new school message from someone else also goes to
 // Claude there (wake.mjs), with the voice-note transcript / file text once they are ready.
 function wake(rec) { if (SERVER && MODE === 'run' && !rec.fromMe && keep.has(rec.chat)) wakeAdd(rec); }
-function soon() {
-  if (soonTimer || MODE === 'pair') return;
-  soonTimer = setTimeout(() => { soonTimer = null; safeFlush().catch((e) => console.log('save messages failed: ' + e.message)); }, 800);
-}
-// ---------- SEEN + MARK READ (his ask 15 Dec 11:18 Israel: "if I already saw it, remove the alert"; "things from the
-// group, you can mark them as read after they are answered") ----------
-// He read a chat on his phone -> 'seen:<chat>' goes to the app, which removes that chat's alert. Known from: WhatsApp's
-// own "chat marked read" sync, or a read receipt on someone else's message (only his own devices send those to us).
-const othersIds = new Map(); // message id -> chat, for messages NOT from him (last 5,000)
-const seenAt = new Map();
-function seenChat(chat) {
-  if (!chat || MODE !== 'run' || (isJidGroup(chat) && !keep.has(chat))) return;
-  if (Date.now() - (seenAt.get(chat) || 0) < 60_000) return;
-  seenAt.set(chat, Date.now());
-  pending.set('seen:' + chat, { chat, at: Date.now() });
-  soon();
-}
-// The app lists 'markread:<chat>' rows ({ chat, id, author, ts }: the last message it handled there) once Claude has
-// handled or he has answered an item. Marked read on all his devices (WhatsApp's own "mark as read" sync, no blue ticks
-// to the sender), then the row is removed. Everything up to that message counts as read.
-async function markReadDone(sock) {
-  const rows = await list('markread:', 50).catch(() => []);
-  const done = [];
-  for (const r of rows) {
-    try {
-      const v = open(r.v);
-      const key = { remoteJid: v.chat, id: v.id, fromMe: !!v.fromMe, ...(isJidGroup(v.chat) && !v.fromMe ? { participant: v.author } : {}) };
-      await sock.chatModify({ markRead: true, lastMessages: [{ key, messageTimestamp: Number(v.ts) }] }, v.chat);
-      done.push(r.k);
-    } catch (e) { console.log('mark read failed: ' + e.message); if (/Expected|Incomplete|Missing/.test(e.message)) done.push(r.k); }
-  }
-  if (done.length) await put([], done).catch(() => {});
-}
 async function safeFlush() {
   while (flushing) await flushing.catch(() => {});
   flushing = flush();
@@ -341,9 +299,7 @@ async function transcribe(buf) {
   await w.ready;
   return new Promise((ok) => { const t = setTimeout(() => ok(''), 180_000); waiting.set(path, (j) => { clearTimeout(t); ok(j.text || ''); }); w.p.stdin.write(path + '\n'); });
 }
-const PART = 1_400_000; // base64 chars per stored part (the database takes items up to 1.9 MB)
-const MAX_FILE = 40_000_000;
-async function media(m, rec, key, body, old = false) {
+async function media(m, rec, key, body) {
   // reuploadRequest: when the file's link on WhatsApp's servers expired (old messages), his phone uploads it again.
   // Baileys 7.0.0 checks error.status, but its own 'Failed to fetch stream' error carries output.statusCode, so its
   // reupload never fired (12 Dec: the 29.9 test board failed). Ask the phone ourselves, then download again.
@@ -354,36 +310,21 @@ async function media(m, rec, key, body, old = false) {
     await curSock.updateMediaMessage(m); // his phone uploads the file again and the message gets the new link
     return get();
   });
+  // 17 Dec: the file is no longer copied to the server database; Claude gets the transcript / file text / pictures.
   if (rec.type === 'audio') {
-    // 12 Dec: transcribing old voice notes one after another on the 1 GB server swapped it to a crawl (the backfill and
-    // the database stalled). Old ones keep the audio file only; Claude transcribes them itself when needed.
-    if (!old) rec.transcript = await transcribe(buf).catch(() => '');
-    if (!old && !rec.transcript) rec.transcribeFailed = true; // the server still judges it (who sent it, the chat around it)
-    if (buf.length <= 1_000_000) { pending.set('media:' + key.slice(4), { mime: body.mimetype || '', name: '', b64: buf.toString('base64') }); rec.media = 'media:' + key.slice(4); } else rec.mediaTooBig = buf.length;
-  } else {
-    // His rule 12 Dec 18:14: files too ("everything it can sensibly see"): the text of a PDF / Word / PowerPoint goes
-    // with the message so the server judges what the file says, not only its name.
-    if (rec.type === 'document' && !/^image\//.test(body.mimetype || '')) rec.docText = await docText(buf, rec.fileName).catch(() => '') || undefined;
-    const mk = 'media:' + key.slice(4);
-    if (buf.length <= 1_000_000) {
-      pending.set(mk, { mime: body.mimetype || '', name: rec.fileName || '', b64: buf.toString('base64') });
-      rec.media = mk;
-    } else if (buf.length <= MAX_FILE) {
-      // 12 Dec: bigger files (teacher PDFs, videos) were kept only in the encrypted run copy, which the server doesn't
-      // make, so they were lost. Now they are stored whole, in parts: mk = {mime, name, size, parts}, mk.p0, mk.p1, ...
-      const b64 = buf.toString('base64'), n = Math.ceil(b64.length / PART);
-      for (let i = 0; i < n; i++) pending.set(`${mk}.p${i}`, { part: i, b64: b64.slice(i * PART, (i + 1) * PART) });
-      pending.set(mk, { mime: body.mimetype || '', name: rec.fileName || '', size: buf.length, parts: n });
-      rec.media = mk;
-    } else rec.mediaTooBig = buf.length;
+    rec.transcript = await transcribe(buf).catch(() => '');
+    if (!rec.transcript) rec.transcribeFailed = true;
+  } else if (rec.type === 'document' && !/^image\//.test(body.mimetype || '')) {
+    // His rule 12 Dec 18:14: the text of a PDF / Word / PowerPoint goes with the message.
+    rec.docText = await docText(buf, rec.fileName).catch(() => '') || undefined;
   }
   // 16 Dec (his "Yes" in the school-tracker channel): Claude must SEE new school photos and videos, not only know one
   // was sent. The photo (or 4 frames of a video) goes to the private photo-store issue first (show.mjs), so the
   // message's wake comment, sent after this, already lists where it is. A video's sound is transcribed like a voice note.
-  const fresh = SERVER && MODE === 'run' && !old && !rec.fromMe && keep.has(rec.chat);
+  const fresh = SERVER && MODE === 'run' && !rec.fromMe && keep.has(rec.chat);
   if (fresh && (rec.type === 'image' || rec.type === 'video' || (rec.type === 'document' && /^image\//.test(body.mimetype || '')))) await showMedia(rec, 'media:' + key.slice(4), buf, body.mimetype || '');
   if (fresh && rec.type === 'video' && buf.length <= 25_000_000) rec.transcript = (await transcribe(buf).catch(() => '')) || undefined;
-  pending.set(key, rec);
+  return rec;
 }
 
 let saved = 0;
@@ -399,184 +340,6 @@ async function flush() {
   saved += items.length;
   if (pending.size) { await new Promise((ok) => setTimeout(ok, 1500)); await flush(); } // gentle on the free database
 }
-async function status(extra) {
-  await put([{ k: 'status', v: seal({ at: new Date().toISOString(), mode: MODE, server: SERVER, savedThisRun: saved, ...extra }) }]).catch(() => {});
-}
-
-// ---------- backfill: every old school photo/file (his words 12 Dec: "Claude should see every photo ever") ----------
-// Claude writes the job 'backfill' = { since: <unix s>, order?: [chat], targets?: [{ chat, id }] }. Then the server reader,
-// in every run until the job is done: (1) gets each target first (priority files), (2) walks every school chat back,
-// 50 messages a page, until 'since': it asks his phone for that history (fetchMessageHistory) and downloads every
-// photo / file / voice note that has no stored copy (an expired one is uploaded again by the phone). Messages missing
-// from the database are saved too. Progress lives in 'backfill-status', so a restart goes on where it stopped.
-// Every run also sweeps the last 4 days of every school chat for a photo/file that was missed (never miss one again).
-let bfStarted = false, bfWait = null;
-const bfLog = []; // last asks/answers, shown in 'backfill-status' (the server has no log Claude can read)
-const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
-function bfFeed(m) {
-  const w = bfWait;
-  if (!w || m.key?.remoteJid !== w.chat || (Number(m.messageTimestamp) || 0) > w.beforeTs) return false;
-  w.got.push(m); w.bump();
-  return true;
-}
-function askPage(chat, anchor, count = 50) {
-  return new Promise((ok) => {
-    const w = { chat, beforeTs: anchor.ts, got: [], timer: null };
-    const done = () => { if (bfWait === w) bfWait = null; clearTimeout(w.timer); ok(w.got); };
-    w.bump = () => { clearTimeout(w.timer); w.timer = setTimeout(done, 10_000); }; // the phone's answer can come in a few parts
-    bfWait = w;
-    w.timer = setTimeout(done, 90_000);
-    bfLog.push({ at: new Date().toISOString().slice(11, 19), ev: 'ask', chat: chat.slice(-6), id: anchor.id.slice(0, 8), ts: anchor.ts }); bfLog.splice(0, bfLog.length - 15);
-    curSock.fetchMessageHistory(count, { remoteJid: chat, id: anchor.id, fromMe: !!anchor.fromMe }, anchor.ts * 1000)
-      .catch((e) => { bfLog.push({ ev: 'askfail', e: String(e.message).slice(0, 80) }); done(); });
-  });
-}
-async function bfLoad(chat, st) {
-  const msgs = (await list(`msg:${chat}:`, 250)).map((r) => { try { return open(r.v); } catch { return null; } }).filter(Boolean);
-  const known = new Set(msgs.map((x) => `msg:${chat}:${x.id}`));
-  if (!msgs.length) throw new Error('no messages read'); // database busy: try this chat later, never walk it blind
-  // 12 Dec: listing every stored file of a big chat (values included) was too big for the server (it answered dbDown,
-  // empty). A message whose file is stored carries its key in 'media', so the messages alone tell what is there.
-  const have = new Set(msgs.filter((x) => x.media).map((x) => x.media));
-  for (const [id, n] of Object.entries(st.failed || {})) if (n >= 3 && id.startsWith(chat + ':')) have.add('media:' + id); // gave up on it
-  for (const x of msgs) if (x.mediaTooBig) have.add(`media:${chat}:${x.id}`); // over 40 MB: only its name is kept
-  msgs.sort((x, y) => y.ts - x.ts);
-  return { msgs, known, have };
-}
-async function bfPages(chat, anchor, until, st, data, stopWhen = () => false, count = 50) {
-  const ctx = {
-    have: data.have, known: data.known,
-    ok: (rec) => { data.have.add(`media:${chat}:${rec.id}`); st.got = (st.got || 0) + 1; delete (st.failed || {})[`${chat}:${rec.id}`]; },
-    fail: (rec, e) => { st.failed ??= {}; const k = `${chat}:${rec.id}`; st.failed[k] = (st.failed[k] || 0) + 1; st.lastError = String(e?.message || e).slice(0, 120); },
-  };
-  let pages = 0, empty = 0;
-  while (!stop && pages < 300) {
-    const got = await askPage(chat, anchor, count);
-    if (!got.length) {
-      if (++empty >= 2) {
-        // 12 Dec: the phone ignored some anchors. Try once more from the stored message just older than the anchor.
-        const alt = data.msgs.find((x) => x.ts < anchor.ts && x.id !== anchor.id);
-        if (empty === 2 && alt) { anchor = { id: alt.id, fromMe: !!alt.fromMe, ts: alt.ts }; await sleep(5000); continue; }
-        return pages ? 'start' : 'silent';
-      }
-      await sleep(20_000); continue;
-    }
-    empty = 0; pages++; st.pages = (st.pages || 0) + 1;
-    let oldest = anchor;
-    for (const m of got) {
-      const ts = Number(m.messageTimestamp) || 0;
-      if (ts && ts < oldest.ts) oldest = { id: m.key.id, fromMe: !!m.key.fromMe, ts };
-      if (ts && ts < until) continue;
-      const job = take(m, false, ctx);
-      // one download at a time (gentle on the 1 GB server and his phone), at most 3 min each: 12 Dec a re-upload the
-      // phone never answered held the whole backfill for 25 min. 13 Dec: a teacher's textbook PDF ("מכניקה ניוטונית
-      // כרך א") failed twice on the 3 min limit (big file, slow phone re-upload), so documents and videos get 15 min.
-      const big = !!(m.message?.documentMessage || m.message?.documentWithCaptionMessage || m.message?.videoMessage);
-      const limit = big ? 900_000 : 180_000;
-      if (job) await Promise.race([job, sleep(limit).then(() => { ctx.fail({ id: m.key.id }, new Error(`timeout ${limit / 60_000} min`)); bfLog.push({ ev: 'timeout', id: m.key.id.slice(0, 8) }); })]);
-      if (Date.now() - (st.savedAt || 0) > 60_000) { st.savedAt = Date.now(); await bfSave(st); }
-      data.known.add(`msg:${chat}:${m.key.id}`);
-    }
-    await safeFlush().catch(() => {});
-    if (oldest === anchor) return 'start';
-    anchor = oldest;
-    (st.chats[chat] ??= {}).cursor = anchor;
-    await bfSave(st);
-    if (anchor.ts < until || stopWhen()) return 'done';
-    await sleep(3000);
-  }
-  return stop ? 'stopped' : 'done';
-}
-async function bfSave(st) { st.at = new Date().toISOString(); st.log = bfLog; await put([{ k: 'backfill-status', v: seal(st) }]).catch(() => {}); }
-async function backfill() {
-  let job = null, st = null;
-  // 12 Dec: a busy database answer was read as "no job, no progress" and the empty progress was saved over the real one.
-  // Load until it really answers; save nothing before that.
-  // After a restart the database's tunnel address is new and the app learns it only at the next hello (up to 5 min):
-  // until then reads come from a partial copy. So the school list is (re)loaded here, and an empty one means "wait".
-  for (let i = 0; !st; i++) {
-    try {
-      let got = false;
-      for (const r of await list('school')) if (r.k === 'school') got = setSchool(open(r.v)) || got;
-      if (!got) throw new Error('no school list yet');
-      const rows = await list('backfill');
-      st = { chats: {} };
-      for (const r of rows) { if (r.k === 'backfill') job = open(r.v); if (r.k === 'backfill-status') st = { chats: {}, ...open(r.v) }; }
-    } catch (e) { if (stop || i > 60) return; await sleep(60_000); }
-  }
-  const chats = [...new Set([...(job?.order || []), ...keep])].filter((c) => keep.has(c));
-  await sweep(chats, st);
-  if (job && st.jobAt !== (job.at || '')) st = { chats: {}, jobAt: job.at || '', failed: st.failed || {} }; // a new job starts fresh
-  if (job && !st.done) await bfJob(job, chats, st);
-  // (4) from now on, every hour: the sweep (a photo/file that came while the reader was away is fetched within the hour)
-  // Quiet night (his rule 16 Dec: "no checks 00:00-07:00"): no sweep then; new messages are still saved as they come.
-  while (!stop) { await sleep(60 * 60_000); if (!stop && !quietNight()) await sweep(chats, st); }
-}
-function quietNight() {
-  return Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Jerusalem', hour: '2-digit', hourCycle: 'h23' }).format(new Date())) < 7;
-}
-async function sweep(chats, st) {
-  // (1) the last 4 days of every school chat
-  const recent = Math.floor(Date.now() / 1000) - 4 * 86400;
-  for (const chat of chats) {
-    if (stop) return;
-    const data = await bfLoad(chat, st).catch(() => null);
-    if (!data) continue;
-    const miss = () => data.msgs.filter((x) => x.ts >= recent && MEDIA_TYPES.has(x.type) && !data.have.has(`media:${chat}:${x.id}`));
-    if (!data.msgs.length || !miss().length) continue;
-    const top = data.msgs[0];
-    console.log(`sweep: ${miss().length} missed file(s) in a school chat`);
-    await bfPages(chat, { id: top.id, fromMe: !!top.fromMe, ts: top.ts }, recent, st, data, () => !miss().length);
-  }
-  st.sweptAt = new Date().toISOString();
-  await bfSave(st);
-}
-async function bfJob(job, chats, st) {
-  bfLog.push({ at: new Date().toISOString().slice(11, 19), ev: 'job' }); await bfSave(st);
-  // (2) priority targets: ask for the few messages just before the message that came after each target
-  for (const t of job.targets || []) {
-    if (stop) return;
-    const data = await bfLoad(t.chat, st).catch(() => null);
-    if (!data) continue;
-    if (data.have.has(`media:${t.chat}:${t.id}`)) continue;
-    const i = data.msgs.findIndex((x) => x.id === t.id);
-    const after = i > 0 ? data.msgs[i - 1] : data.msgs[0];
-    if (!after) continue;
-    const tgtTs = i >= 0 ? data.msgs[i].ts : 0;
-    await bfPages(t.chat, { id: after.id, fromMe: !!after.fromMe, ts: after.ts }, tgtTs, st, data, () => data.have.has(`media:${t.chat}:${t.id}`), 20);
-    console.log('backfill target ' + (data.have.has(`media:${t.chat}:${t.id}`) ? 'saved' : 'not saved yet'));
-  }
-  bfLog.push({ at: new Date().toISOString().slice(11, 19), ev: 'walk' }); await bfSave(st);
-  // (3) the whole walk, chat by chat
-  let tries = 0, silentRow = 0;
-  const queue = [...chats];
-  for (const chat of queue) {
-    if (stop) return;
-    const c = (st.chats[chat] ??= {});
-    if (c.done) continue;
-    let data = null;
-    for (let i = 0; i < 5 && !data; i++) data = await bfLoad(chat, st).catch(async (e) => { if (/no messages/.test(e.message)) return { msgs: [] }; bfLog.push({ at: new Date().toISOString().slice(11, 19), ev: 'loadfail', chat: chat.slice(-6), e: String(e.message).slice(0, 60) }); await bfSave(st); await sleep(60_000); return null; });
-    if (!data) { queue.push(chat); if (++tries > 40) return; continue; }
-    const top = data.msgs[0];
-    if (!top) { c.done = 'no messages'; continue; }
-    const from = c.cursor || { id: top.id, fromMe: !!top.fromMe, ts: top.ts };
-    const r = await bfPages(chat, from, job.since || 0, st, data);
-    if (r === 'silent') {
-      // the phone didn't answer for this chat: go on with the others, come back to it at the end (rest 20 min only
-      // when every chat left in the queue was silent in a row)
-      c.silent = (c.silent || 0) + 1; st.note = 'phone did not answer ' + new Date().toISOString(); await bfSave(st);
-      silentRow++;
-      if (++tries > 40) return;
-      if (silentRow >= chats.filter((ch) => !st.chats[ch]?.done).length) { silentRow = 0; await sleep(20 * 60_000); }
-      queue.push(chat); continue;
-    }
-    silentRow = 0;
-    if (r !== 'stopped') { c.done = r; await bfSave(st); }
-  }
-  if (chats.length && chats.every((ch) => st.chats[ch]?.done)) { st.done = true; console.log('backfill done'); }
-  await bfSave(st);
-}
-
 // ---------- pairing code -> commit status (only Claude reads it; the code is useless to anyone else) ----------
 async function postCode(code) {
   if (SERVER) { await put([{ k: 'pairing', v: seal({ code, at: new Date().toISOString() }) }]).catch(() => {}); console.log('Pairing code saved for Claude'); return; }
@@ -596,7 +359,7 @@ if (SERVER && MODE === 'run') {
 }
 const had = MODE === 'pair' ? false : localOk ? true : await loadState();
 if (SERVER && MODE === 'run' && !had && process.env.PHONE) { console.log('No session anywhere: run this server once with MODE=pair.'); }
-if (MODE === 'run' && !had) { console.log('Not linked yet. Run with MODE=pair first.'); await status({ linked: false, reason: 'no session saved' }).catch(() => {}); process.exit(0); }
+if (MODE === 'run' && !had) { console.log('Not linked yet. Run with MODE=pair first.'); process.exit(0); }
 if (MODE === 'pair') { rmSync(DIR, { recursive: true, force: true }); mkdirSync(DIR, { recursive: true }); }
 if (localOk) storedChunks = (await list('state:').catch(() => [])).length; // so the backup save replaces the old chunks
 
@@ -616,17 +379,13 @@ if (!hadLabels) {
   for (const f of readdirSync(DIR)) if (f.startsWith('app-state-sync-version')) rmSync(DIR + '/' + f);
 }
 const { state, saveCreds } = await useMultiFileAuthState(DIR);
-if (MODE === 'run' && !state.creds.registered) { console.log('Not linked yet. Run with MODE=pair first.'); await status({ linked: false, reason: 'session has no sign-in data' }).catch(() => {}); process.exit(0); }
+if (MODE === 'run' && !state.creds.registered) { console.log('Not linked yet. Run with MODE=pair first.'); process.exit(0); }
 const started = Date.now();
 // Use WhatsApp Web's current version: an old one makes linking fail ("Couldn't link device").
 const { version } = await fetchLatestWaWebVersion({}).catch(() => ({ version: undefined }));
 console.log('WhatsApp Web version: ' + (version ? version.join('.') : 'default'));
 let stop = false, loggedOut = false, everOpen = false, codeAsked = 0;
-// Heartbeat (audit 13 Dec): on the server the status was written only at connect and at run end, so a reader that
-// stayed up but lost WhatsApp looked fine for hours. While connected it now refreshes status every 5 min; the app's
-// guard calls the reader stopped when a server status is over 20 min old.
 let isOpen = false, lastBeat = Date.now();
-let lastMarkRead = 0;
 let curSock = null;
 function connect() {
   const sock = curSock = makeWASocket({
@@ -671,8 +430,6 @@ function connect() {
         groupsDirty = true;
       } catch {}
       await saveState().catch((e) => console.log('save session failed: ' + e.message));
-      await status({ linked: true, chats: Object.keys(groups).length, lists: Object.values(labels).filter((l) => !l.deleted).map((l) => l.name) });
-      if (SERVER && MODE === 'run' && !bfStarted) { bfStarted = true; setTimeout(() => backfill().catch((e) => console.log('backfill stopped: ' + e.message)), 6 * 60_000); }
     }
     if (u.connection === 'close') {
       const code = u.lastDisconnect?.error?.output?.statusCode;
@@ -695,17 +452,13 @@ function connect() {
   sock.ev.on('contacts.upsert', (cs) => { contactNames(cs); for (const c of cs) if (c.id && (c.name || c.notify) && !groups[c.id]?.name) { groups[c.id] = { ...groups[c.id], name: c.name || c.notify, kind: isJidGroup(c.id) ? 'group' : 'dm' }; groupsDirty = true; } });
   sock.ev.on('groups.update', (ups) => { for (const g of ups) if (g.id && g.subject) { groups[g.id] = { ...groups[g.id], name: g.subject }; groupsDirty = true; } });
   sock.ev.on('messaging-history.set', ({ chats, contacts, messages, syncType }) => {
-    bfLog.push({ at: new Date().toISOString().slice(11, 19), ev: 'history', syncType, n: (messages || []).length, chats: new Set((messages || []).map((x) => x.key?.remoteJid)).size }); bfLog.splice(0, bfLog.length - 15);
     contactNames(contacts || []);
     for (const c of chats || []) if (c.id && c.name && !groups[c.id]?.name) { groups[c.id] = { ...groups[c.id], name: c.name, kind: isJidGroup(c.id) ? 'group' : 'dm' }; groupsDirty = true; }
-    for (const m of messages || []) { if (!bfFeed(m)) take(m); }
+    for (const m of messages || []) take(m); // only his poll secrets and names come from history; nothing is alerted
   });
-  sock.ev.on('chats.update', (ups) => { for (const c of ups) if (c.unreadCount === 0) seenChat(c.id); });
   // An edit can also arrive as an update of the original message (same id scheme as above, so it is saved once).
   sock.ev.on('messages.update', (ups) => { for (const u of ups) { const em = u.update?.message; if (u.key && (em?.editedMessage || em?.protocolMessage?.editedMessage)) { try { take({ key: u.key, message: em, messageTimestamp: Math.floor(Date.now() / 1000) }, true); } catch (e) { console.log('edit update: ' + e.message); } } } });
-  sock.ev.on('messages.update', (ups) => { for (const u of ups) if ((u.update?.status ?? 0) >= 4 && othersIds.has(u.key?.id)) seenChat(othersIds.get(u.key.id)); });
-  sock.ev.on('message-receipt.update', (ups) => { for (const u of ups) if (u.receipt?.readTimestamp && othersIds.has(u.key?.id)) seenChat(othersIds.get(u.key.id)); });
-  sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of messages) { if (type === 'notify' || !bfFeed(m)) take(m, type === 'notify'); } });
+  sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of messages) take(m, type === 'notify'); });
   return sock;
 }
 let sock = connect();
@@ -713,12 +466,7 @@ let sock = connect();
 const deadline = started + (MODE === 'pair' ? 25 * 60_000 : RUN_MS); // pairing stays on longer so the whole history arrives
 while (!stop && Date.now() < deadline) {
   await new Promise((ok) => setTimeout(ok, 20_000));
-  if (SERVER && MODE === 'run' && isOpen && Date.now() - lastBeat > 5 * 60_000) {
-    lastBeat = Date.now();
-    await status({ linked: true, chats: Object.keys(groups).length, lists: Object.values(labels).filter((l) => !l.deleted).map((l) => l.name) });
-  }
   await safeFlush().catch((e) => console.log('save messages failed: ' + e.message));
-  if (SERVER && MODE === 'run' && isOpen && Date.now() - lastMarkRead > 60_000) { lastMarkRead = Date.now(); await markReadDone(curSock).catch((e) => console.log('mark read: ' + e.message)); }
   if (everOpen && Date.now() - lastStateSave > 120_000) { lastStateSave = Date.now(); await saveState().catch((e) => console.log('save session failed: ' + e.message)); }
 }
 stop = true;
@@ -727,11 +475,9 @@ await safeFlush().catch((e) => console.log('save messages failed: ' + e.message)
 if (loggedOut) {
   console.log('WhatsApp logged this device out. Pair again.');
   await put([], Array.from({ length: storedChunks }, (_, i) => 'state:' + i)).catch(() => {});
-  await status({ linked: false, reason: 'logged out' });
   process.exit(1);
 }
 if (everOpen) await saveState().catch((e) => console.log('save session failed: ' + e.message));
-await status({ linked: !!state.creds.registered && everOpen, chats: Object.keys(groups).length, lists: Object.values(labels).filter((l) => !l.deleted).map((l) => l.name) });
 console.log(`Done. Saved ${saved} items. Linked: ${!!state.creds.registered}`);
 try { sock.end(undefined); } catch {}
 process.exit(everOpen ? 0 : 1);

@@ -111,10 +111,10 @@ async function eventsOn(name, date) { // raw events of one Israel day in one cal
   return out;
 }
 const summary = (e) => unesc(prop(e.ev, 'SUMMARY')?.value || '');
-function describe(e) {
+function describe(e, full) {
   return { title: summary(e), start: readWhen(prop(e.ev, 'DTSTART')), end: readWhen(prop(e.ev, 'DTEND')), uid: prop(e.ev, 'UID')?.value || '',
     repeats: !!prop(e.ev, 'RRULE') || /RECURRENCE-ID/.test(e.ev) || (e.ics.match(/BEGIN:VEVENT/g) || []).length > 1,
-    notes: unesc(prop(e.ev, 'DESCRIPTION')?.value || '').slice(0, 400), extra: e.ev.split(/\r?\n/).map((l) => l.split(/[;:]/)[0]).filter((k) => k.startsWith('X-')),
+    notes: unesc(prop(e.ev, 'DESCRIPTION')?.value || '').slice(0, full ? 20000 : 400), extra: e.ev.split(/\r?\n/).map((l) => l.split(/[;:]/)[0]).filter((k) => k.startsWith('X-')),
     attachments: (e.ev.match(/^ATTACH[;:]/gm) || []).length };
 }
 // 17 Dec (his "check the group and the calendar for the files"): read-only, returns the text of an event's attached files.
@@ -171,8 +171,8 @@ const wrap = (ev) => ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//wa-reader//sc
 
 async function run(o) {
   if (o.op === 'find') {
-    if (o.title || o.uid) { const e = await findOne(o); return o.files ? { ...describe(e), files: await attachTexts(e.ev) } : describe(e); }
-    return { events: (await eventsOn(o.calendar, o.date)).map(describe) };
+    if (o.title || o.uid) { const e = await findOne(o); return o.files ? { ...describe(e, o.full), files: await attachTexts(e.ev) } : describe(e, o.full); }
+    return { events: (await eventsOn(o.calendar, o.date)).map((e) => describe(e, o.full)) };
   }
   if (o.op === 'add') {
     if (!o.title || !o.start) throw new Error('add needs title and start');
@@ -201,6 +201,13 @@ async function run(o) {
     if (s.title != null) ev = setProp(ev, 'SUMMARY', fold('SUMMARY:' + esc(s.title)));
     if (s.notes != null) ev = setProp(ev, 'DESCRIPTION', s.notes === '' ? null : fold('DESCRIPTION:' + esc(s.notes)));
     ev = times(ev, s.start, s.end);
+    let copied = 0;
+    if (s.attachFrom) { // 17 Dec (his "merge the math test and the assignment ... and all the files"): copy another event's files onto this one
+      const src = await findOne({ calendar: o.calendar, ...s.attachFrom });
+      const have = new Set(ev.split(/\r?\n/).filter((l) => /^ATTACH[;:]/.test(l)));
+      const add = src.ev.split(/\r?\n/).filter((l) => /^ATTACH[;:]/.test(l) && !have.has(l));
+      if (add.length) { ev = ev.trimEnd() + '\r\n' + add.join('\r\n'); copied = add.length; }
+    }
     ev = setProp(ev, 'DTSTAMP', 'DTSTAMP:' + utc(new Date()));
     ev = setProp(ev, 'LAST-MODIFIED', 'LAST-MODIFIED:' + utc(new Date()));
     const seq = Number(prop(ev, 'SEQUENCE')?.value || 0) + 1;
@@ -212,7 +219,7 @@ async function run(o) {
     const r = await dav(e.href, 'PUT', { body, headers: { 'content-type': 'text/calendar; charset=utf-8', ...(e.etag ? { 'if-match': e.etag } : {}) } });
     if (!r.ok) throw new Error('iCloud refused the change (' + r.status + '): ' + (await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 200));
     const after = describe({ ev, ics: body });
-    return { edited: d.title, calendar: o.calendar, before: d.start + ' - ' + d.end, after: after.start + ' - ' + after.end, title: after.title };
+    return { edited: d.title, calendar: o.calendar, before: d.start + ' - ' + d.end, after: after.start + ' - ' + after.end, title: after.title, attachments: after.attachments, ...(s.attachFrom ? { copiedFiles: copied } : {}) };
   }
   throw new Error('unknown op "' + o.op + '"');
 }

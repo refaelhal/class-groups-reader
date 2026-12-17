@@ -192,6 +192,7 @@ async function readMsgs(o) {
     const { chat, m } = all[i];
     const x = { k: `msg:${chat}:${m.id}`, c: (sc.names[chat] || '').slice(0, 30), t: ilText(new Date(m.ts * 1000)), f: m.fromMe ? 'me' : (m.from || ''), ty: m.type,
       x: String(m.text || '').slice(0, max) };
+    if (o.authors && m.author) x.a = m.author;
     if (m.fileName) x.fn = m.fileName;
     if (m.media) x.file = 1;
     if (m.mediaTooBig) x.big = 1;

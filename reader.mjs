@@ -241,9 +241,12 @@ function take(m, live = false) {
   // (picture saved for Claude, transcript, file text) as a second note once they are ready.
   wake(rec);
   if (MEDIA_TYPES.has(rec.type) && !rec.fromMe && keep.has(chat)) {
+    // 17 Dec (his "find a way to reach the file, so it doesn't happen next time"): the message itself, with the key that
+    // opens its file, is saved the moment it arrives, so the file can still be downloaded later if the first try fails.
+    if (SAVE_TYPES.includes(rec.type)) keepMsg(chat, rec.id, m, { name: rec.fileName || '', mime: body.mimetype || '', from: rec.from || '', ts: rec.ts });
     // a file over 40 MB is not downloaded (the 1 GB server); Claude still gets the alert with its name
     if (Number(body.fileLength || 0) > 40_000_000) { wake({ ...rec, followUp: true, showFailed: 'too big to download' }); return; }
-    const job = media(m, { ...rec }, key, body).then((full) => wake({ ...full, followUp: true }), (e) => { console.log('media failed: ' + e.message); wake({ ...rec, followUp: true, showFailed: 'could not download' }); }).finally(() => inMedia.delete(job));
+    const job = media(m, { ...rec }, key, body).then((full) => wake({ ...full, followUp: true }), (e) => { console.log('media failed: ' + e.message); wake({ ...rec, followUp: true, showFailed: 'could not download' }); if (SAVE_TYPES.includes(rec.type)) retryKeep(chat, rec.id, m, rec, body); }).finally(() => inMedia.delete(job));
     inMedia.add(job);
   }
 }
@@ -307,7 +310,7 @@ async function media(m, rec, key, body) {
   const buf = await download(m);
   // 17 Dec (his "attach the file to the event"): a school file, photo or video is kept on the server's disk for a while,
   // so Claude can attach it to the test's calendar event (cal.mjs attachMsg). Nothing else reads these copies.
-  if (SERVER && MODE === 'run' && !rec.fromMe && keep.has(rec.chat) && ['document', 'image', 'video'].includes(rec.type)) keepFile(rec.chat, rec.id, buf, { name: rec.fileName || '', mime: body.mimetype || '', from: rec.from || '', ts: rec.ts });
+  if (SERVER && MODE === 'run' && !rec.fromMe && keep.has(rec.chat) && SAVE_TYPES.includes(rec.type)) keepFile(rec.chat, rec.id, buf, { name: rec.fileName || '', mime: body.mimetype || '', from: rec.from || '', ts: rec.ts });
   // 17 Dec: the file is no longer copied to the server database; Claude gets the transcript / file text / pictures.
   if (rec.type === 'audio') {
     rec.transcript = await transcribe(buf).catch(() => '');
@@ -336,9 +339,10 @@ async function download(m) {
 }
 
 // ---------- school files for the calendar (17 Dec, his "attach the file to the event") ----------
-// New school files are kept in WA_DIR/files for 30 days (at most 400 MB, oldest first out). Older files come from the
-// old database (media:<chat>:<id>, saved before 17 Dec), and a file neither has is asked from his phone again.
-const FILES = DIR + '/files', FILE_DAYS = 30, FILE_CAP = 400_000_000;
+// New school files are kept in WA_DIR/files for a year (at most 15 GB of the server's 47 GB, oldest first out), so a file
+// sent in December is still there for a test in June. Older files come from the old database (media:<chat>:<id>, saved
+// before 17 Dec), and a file neither has is downloaded again from the saved message, or asked from his phone again.
+const FILES = DIR + '/files', FILE_DAYS = 365, FILE_CAP = 15_000_000_000, SAVE_TYPES = ['document', 'image', 'video'];
 const fileId = (chat, id) => createHash('sha256').update(chat + ':' + id).digest('hex').slice(0, 32);
 function pruneFiles() {
   let all = [];
@@ -347,8 +351,31 @@ function pruneFiles() {
   let total = 0;
   for (const x of all) {
     total += x.size || 0;
-    if ((x.savedAt || 0) < Date.now() - FILE_DAYS * 86400_000 || total > FILE_CAP) { rmSync(FILES + '/' + x.f + '.json', { force: true }); rmSync(FILES + '/' + x.f + '.bin', { force: true }); }
+    if ((x.savedAt || 0) < Date.now() - FILE_DAYS * 86400_000 || total > FILE_CAP) { for (const e of ['.json', '.bin', '.msg']) rmSync(FILES + '/' + x.f + e, { force: true }); }
   }
+}
+// The message itself (its file key and link), as JSON with byte fields in base64, so the file can be downloaded later.
+const toJson = (_k, v) => (v instanceof Uint8Array ? { $b: Buffer.from(v).toString('base64') } : v && v.type === 'Buffer' && Array.isArray(v.data) ? { $b: Buffer.from(v.data).toString('base64') } : v);
+const fromJson = (_k, v) => (v && typeof v.$b === 'string' ? Buffer.from(v.$b, 'base64') : v);
+function keepMsg(chat, id, m, meta) {
+  if (!(SERVER && MODE === 'run')) return;
+  try {
+    mkdirSync(FILES, { recursive: true, mode: 0o700 });
+    writeFileSync(FILES + '/' + fileId(chat, id) + '.msg', JSON.stringify({ meta, m: { key: m.key, message: m.message, messageTimestamp: Number(m.messageTimestamp) || 0, pushName: m.pushName || '' } }, toJson), { mode: 0o600 });
+  } catch (e) { console.log('[files] keep message: ' + e.message); }
+}
+function savedMsg(chat, id) {
+  try { return JSON.parse(readFileSync(FILES + '/' + fileId(chat, id) + '.msg', 'utf8'), fromJson); } catch { return null; }
+}
+// A download that failed on arrival is tried again: after 30 s, 2 min, 10 min, 30 min, 2 h and 6 h.
+const RETRY_MS = [30_000, 120_000, 600_000, 1_800_000, 7_200_000, 21_600_000];
+function retryKeep(chat, id, m, rec, body, n = 0) {
+  if (n >= RETRY_MS.length || savedFile(chat, id)) return;
+  setTimeout(async () => {
+    if (savedFile(chat, id)) return;
+    try { const buf = await download(m); keepFile(chat, id, buf, { name: rec.fileName || '', mime: body.mimetype || '', from: rec.from || '', ts: rec.ts }); console.log('[files] saved on try ' + (n + 2)); }
+    catch (e) { console.log('[files] try ' + (n + 2) + ' failed: ' + e.message); retryKeep(chat, id, m, rec, body, n + 1); }
+  }, RETRY_MS[n]).unref?.();
 }
 function keepFile(chat, id, buf, meta) {
   try {
@@ -401,8 +428,11 @@ function askPhone(chat, id, hint = {}) {
     for (const [k, at] of askedLate) if (at < Date.now() - 600_000) askedLate.delete(k);
     (async () => {
       try { await curSock.requestPlaceholderResend({ remoteJid: chat, id, fromMe: !!hint.fromMe, ...(hint.participant ? { participant: hint.participant } : {}) }); } catch (e) { console.log('[files] resend ask: ' + e.message); }
-      const a = hint.anchor || lastKey[chat];
-      if (a && a.id !== id) {
+      // The phone sends the messages before the one named here. With no newer message in the chat (the file is the
+      // newest), a made-up id with the time "now" works too: 17 Dec it brought back Oni's 13:08 presentation.
+      let a = hint.anchor || lastKey[chat];
+      if (!a || a.id === id) a = { id: '3EB0' + randomBytes(9).toString('hex').toUpperCase(), fromMe: true, ts: Math.floor(Date.now() / 1000) };
+      {
         try { await curSock.fetchMessageHistory(50, { remoteJid: chat, id: a.id, fromMe: !!a.fromMe, ...(a.participant ? { participant: a.participant } : {}) }, Number(a.ts) * 1000); } catch (e) { console.log('[files] history ask: ' + e.message); }
       }
     })();
@@ -423,6 +453,11 @@ export async function fileFor(chat, id, hint = {}) {
   const have = savedFile(chat, id) || dbFile(chat, id);
   if (have) return have;
   if (!curSock) throw new Error('WhatsApp is not connected right now');
+  const sm = savedMsg(chat, id);
+  if (sm?.m?.message) {
+    try { const buf = await download(sm.m); keepFile(chat, id, buf, sm.meta || {}); return { ...(sm.meta || {}), buf, source: 'saved message' }; }
+    catch (e) { console.log('[files] saved message download: ' + e.message); }
+  }
   const m = await askPhone(chat, id, hint);
   if (!m) throw new Error('his phone did not send this message again (it can work once a newer message arrives in that chat)');
   const body = mediaBody(m);

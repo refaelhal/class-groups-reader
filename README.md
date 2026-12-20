@@ -18,3 +18,6 @@ PR comments (GitHub writes need his approval tap; chat messages don't). Off unle
 vault secret) is set to that chat's exact JID. Format: a message containing `[[muse-cal v1]]` and a fenced
 JSON block `{"id":"<unique>","ops":[...]}` — same ops as `school-cal`. Results post to PR #293 as
 `school-cal-done`. Nothing else from that private chat is saved, forwarded or logged.
+Discovery: while `MUSE_WA_JID` is unset, Muse can send `[[muse-cal-discover v1]]` in that chat; the server
+posts one rate-limited (1/hour) `<!-- muse-cal-discover v1 -->` comment to PR #293 with only the sender chat
+JID and timestamp, so Muse can set `MUSE_WA_JID` in the vault. Once set, discovery is fully disabled.

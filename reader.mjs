@@ -17,9 +17,9 @@ import { createInterface } from 'node:readline';
 import { mkdirSync, rmSync, readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, createHash } from 'node:crypto';
-import { wakeAdd, wakeHello } from './wake.mjs';
+import { wakeAdd, wakeHello, postDiscover } from './wake.mjs';
 import { startCal, handleOps } from './cal.mjs';
-import { maybeMuseCal, museJid } from './muse-cal.mjs';
+import { maybeMuseCal, museJid, maybeDiscover } from './muse-cal.mjs';
 import { showMedia } from './show.mjs';
 
 const MODE = process.env.MODE || 'run';
@@ -205,6 +205,18 @@ function take(m, live = false) {
       maybeMuseCal({ chat, fromMe: !!m.key.fromMe, text }, (req) => handleOps(req, 'muse-wa')).catch((e) => console.log('[muse-cal] ' + e.message));
     }
     return;
+  }
+  // 20 Dec discovery: while MUSE_WA_JID is unset, a live incoming [[muse-cal-discover v1]] message posts
+  // only its sender chat JID + timestamp to PR #293 (rate-limited, see muse-cal.mjs) so Muse can set the
+  // vault. The token message itself is never saved/forwarded; all other messages keep existing handling.
+  if (SERVER && MODE === 'run' && live && !m.key.fromMe && !museJid()) {
+    let mm = m.message;
+    if (mm.ephemeralMessage) mm = mm.ephemeralMessage.message;
+    const text = mm.conversation || mm.extendedTextMessage?.text || '';
+    if (text.includes('[[muse-cal-discover v1]]')) {
+      maybeDiscover({ chat, fromMe: false, live: true, text, ts: Number(m.messageTimestamp) || Math.floor(Date.now() / 1000) }, postDiscover).catch((e) => console.log('[muse-cal] ' + e.message));
+      return;
+    }
   }
   // 16 Dec (his "Limit it" in the school-tracker channel): save ONLY the school chats on the list (keep), his own
   // messages in them included. A new chat is saved only after he says to add it. Until the list has loaded, the

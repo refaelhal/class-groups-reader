@@ -28,3 +28,33 @@ test('only the configured chat executes, once per id', async () => {
   assert.equal(await maybeMuseCal({ chat: jid, fromMe: false, text: 'just chatting' }, run), true);
   assert.equal(runs, 1);
 });
+
+import { maybeDiscover, DISCOVER_TOKEN } from './muse-cal.mjs';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+test('discovery: token posts sender JID once, rate-limited, off when configured', async () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'muse-discover-')), 'state.json');
+  const posts = [];
+  const post = async (chat, ts) => { posts.push([chat, ts]); };
+  const base = { chat: '555@s.whatsapp.net', fromMe: false, live: true, text: 'hi ' + DISCOVER_TOKEN, ts: 1797770000 };
+  const t0 = 1_797_770_000_000;
+  // no token / fromMe / history: not consumed, nothing posted
+  assert.equal(await maybeDiscover({ ...base, text: 'hello' }, post, { jid: '', file, now: t0 }), false);
+  assert.equal(await maybeDiscover({ ...base, fromMe: true }, post, { jid: '', file, now: t0 }), false);
+  assert.equal(await maybeDiscover({ ...base, live: false }, post, { jid: '', file, now: t0 }), false);
+  assert.equal(posts.length, 0);
+  // token while unconfigured: consumed, one post with chat JID + timestamp only
+  assert.equal(await maybeDiscover(base, post, { jid: '', file, now: t0 }), true);
+  assert.deepEqual(posts, [['555@s.whatsapp.net', 1797770000]]);
+  // repeat within the hour: consumed but ignored (persisted rate limit)
+  assert.equal(await maybeDiscover(base, post, { jid: '', file, now: t0 + 59 * 60_000 }), true);
+  assert.equal(posts.length, 1);
+  // after an hour it may post again
+  assert.equal(await maybeDiscover(base, post, { jid: '', file, now: t0 + 61 * 60_000 }), true);
+  assert.equal(posts.length, 2);
+  // once MUSE_WA_JID is set, discovery is fully disabled
+  assert.equal(await maybeDiscover(base, post, { jid: '555@s.whatsapp.net', file, now: t0 + 3 * 3600_000 }), false);
+  assert.equal(posts.length, 2);
+});

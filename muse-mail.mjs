@@ -48,21 +48,50 @@ export function extractRequest(body) {
   return null;
 }
 
-/** Gate one fetched message {from, text}. Returns status string. Deps injectable for tests. */
+/** Plain-text body of a mail.tm message, falling back to de-tagged HTML when text is empty/markerless. */
+export function messageText(msg) {
+  const text = typeof msg?.text === 'string' ? msg.text : '';
+  if (text.includes(MARKER)) return text;
+  const html = Array.isArray(msg?.html) ? msg.html.join('\n') : (typeof msg?.html === 'string' ? msg.html : '');
+  if (!html) return text;
+  const plain = html
+    .replace(/<br\s*\/?>/gi, '\n').replace(/<\/div>/gi, '\n').replace(/<[^>]+>/g, '')
+    .replace(/&quot;/g, '"').replace(/&#0?39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&');
+  return plain.includes(MARKER) ? plain : text;
+}
+
+/** Sender email from mail.tm's {address,name} (or a bare string), lowercased. */
+export function senderAddress(msg) {
+  const raw = String(msg?.from?.address || msg?.from?.name || msg?.from || '');
+  const m = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.exec(raw);
+  return (m ? m[0] : raw.trim()).toLowerCase();
+}
+
+/** Gate one fetched message {from, text, html}. Returns status string. Deps injectable for tests. */
 export async function processMessage(msg, runOps, cfg, deps = {}) {
   if (!cfg) return 'off';
-  const from = String(msg?.from?.address || msg?.from || '').trim().toLowerCase();
-  if (from !== ALLOWED_SENDER) return 'bad-sender';
-  const req = extractRequest(msg?.text || '');
+  const body = messageText(msg);
+  const reject = async (status, id = '') => {
+    // A marker-bearing rejection must not vanish silently (20 Dec: two test mails were consumed
+    // and deleted with no trace). Report status/shape only — never body content or secrets.
+    if (body.includes(MARKER) && deps.onReject) {
+      try { await deps.onReject({ status, id, from: senderAddress(msg), textLen: (msg?.text || '').length, htmlLen: (Array.isArray(msg?.html) ? msg.html.join('') : msg?.html || '').length }); } catch {}
+    }
+    console.log(`[muse-mail] rejected ${status}${id ? ' ' + id : ''}`);
+    return status;
+  };
+  if (senderAddress(msg) !== ALLOWED_SENDER) return reject('bad-sender');
+  const req = extractRequest(body);
   const parsed = req && parseRequest(req);
-  if (!parsed) return 'ignored';
+  if (!parsed) return reject('ignored', req?.id || '');
   const seen = deps.alreadyDone || alreadyDone;
   const mark = deps.markDone || markDone;
   const now = deps.now !== undefined ? deps.now : Date.now();
-  if (seen(parsed.id)) return 'duplicate';
-  if (!verifySig(req, cfg.secret)) { console.log('[muse-mail] bad signature, ignored'); return 'bad-sig'; }
+  if (seen(parsed.id)) return reject('duplicate', parsed.id);
+  if (!verifySig(req, cfg.secret)) return reject('bad-sig', parsed.id);
   const exp = Date.parse(req.expires_at);
-  if (!Number.isFinite(exp) || exp <= now) { mark(parsed.id); return 'expired'; }
+  if (!Number.isFinite(exp) || exp <= now) { mark(parsed.id); return reject('expired', parsed.id); }
   mark(parsed.id); // mark first: a crash mid-run must not replay calendar changes
   console.log(`[muse-mail] request ${parsed.id}: ${parsed.ops.length} op(s)`);
   await runOps(parsed);
@@ -87,7 +116,8 @@ export async function pollMailOnce(runOps, deps = {}) {
   try {
     const { token } = await api(fetchImpl, '/token', { method: 'POST', body: JSON.stringify({ address: cfg.address, password: cfg.password }) });
     const list = await api(fetchImpl, '/messages?page=1', {}, token);
-    const members = (list?.['hydra:member'] || []).slice(0, MAX_PER_POLL);
+    // mail.tm returns hydra:member for ld+json, a bare array for application/json — accept both.
+    const members = (Array.isArray(list) ? list : (list?.['hydra:member'] || [])).slice(0, MAX_PER_POLL);
     const out = [];
     for (const m of members) {
       const full = await api(fetchImpl, '/messages/' + encodeURIComponent(m.id), {}, token);
@@ -99,7 +129,7 @@ export async function pollMailOnce(runOps, deps = {}) {
 }
 
 let started = false, wasOn = null;
-export function startMuseMail(runOps) {
+export function startMuseMail(runOps, onReject = null) {
   if (started) return; started = true;
   let busy = false;
   const tick = async () => {
@@ -107,7 +137,7 @@ export function startMuseMail(runOps) {
     try {
       const on = !!mailConfig();
       if (on !== wasOn) { wasOn = on; console.log('[muse-mail] ' + (on ? 'polling mailbox for calendar requests' : 'off (MUSE_MAIL_ADDRESS/MUSE_MAIL_PASSWORD/MUSE_CAL_SECRET not set)')); }
-      if (on) await pollMailOnce(runOps);
+      if (on) await pollMailOnce(runOps, { onReject });
     } catch (e) { console.log('[muse-mail] ' + e.message); }
     busy = false;
   };

@@ -436,7 +436,9 @@ let lessonsAt = 0;
 // ---------- the pull request inbox ----------
 let token = '', etag = '', lastId = 0, since = '';
 const gh = (path, init = {}) => fetch('https://api.github.com/repos/' + REPO + path, { ...init, headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'user-agent': 'wa-reader', 'content-type': 'application/json', ...(init.headers || {}) }, signal: AbortSignal.timeout(20_000) });
-async function answer(text) { await gh(`/issues/${PR}/comments`, { method: 'POST', body: JSON.stringify({ body: OUT + '\n' + text }) }).catch(() => {}); }
+async function answer(text) { await gh(`/issues/${PR}/comments`, { method: 'POST', body: JSON.stringify({ body: OUT + '\n' + text }) }).catch((e) => console.log('[cal] answer post failed: ' + e.message)); }
+/** Post a school-cal-done diagnostic (e.g. a rejected muse-mail request) so Muse can see it on PR #293. */
+export async function postDone(text) { refreshAuth(); await answer(text); }
 const save = () => writeFileSync(STATE, JSON.stringify({ lastId, since }));
 
 function refreshAuth() {

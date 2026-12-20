@@ -1,7 +1,7 @@
 // node --test muse-mail.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mailConfig, extractRequest, processMessage, pollMailOnce, messageText, senderAddress, ALLOWED_SENDER } from './muse-mail.mjs';
+import { mailConfig, extractRequest, extractRequests, processMessage, pollMailOnce, messageText, senderAddress, ALLOWED_SENDER } from './muse-mail.mjs';
 import { signRequest } from './muse-web.mjs';
 
 const SECRET = 'test-secret';
@@ -88,4 +88,39 @@ test('marker-bearing rejection reports via onReject; bare-array list accepted', 
   });
   const ran = [];
   assert.deepEqual(await pollMailOnce(async (r) => ran.push(r), { cfg, fetchImpl, ...dedupe(), now: NOW }), ['ran']);
+});
+
+test('captured Gmail/mail.tm shape: wrapped text/plain, unwrapped html list, still runs', async () => {
+  // Real sample captured 20 Dec (muse-mail-sample-1): from {address, name:''}, text a string
+  // whose JSON line Gmail wrapped by turning spaces in the payload note into literal newlines
+  // (same length as sent), html a one-item list: <div dir="auto">marker<br>\r\n{&quot;...}</div>.
+  const r = req('m-9', { payload: JSON.stringify({ note: 'mail route sample 1', ops }) });
+  const json = JSON.stringify(r);
+  const wrapped = json.replace('mail route sample 1', 'mail\nroute sample\n1');
+  assert.equal(wrapped.length, json.length);
+  const captured = { from: { address: ALLOWED_SENDER, name: '' },
+    text: `[[muse-cal v1]]\n${wrapped}`,
+    html: [`<div dir="auto">[[muse-cal v1]]<br>\r\n${json.replace(/"/g, '&quot;')}</div>`] };
+  assert.deepEqual(extractRequest(captured.text), r); // wrap repaired even without html
+  assert.ok(messageText(captured).includes(json)); // exact unwrapped html preferred over wrapped text
+  const ran = [];
+  assert.equal(await processMessage(captured, async (x) => ran.push(x), cfg, { ...dedupe(), now: NOW }), 'ran');
+  assert.deepEqual(ran, [{ id: 'm-9', ops }]);
+});
+
+test('wrapped plain-text-only body runs; wrap inside sig repaired via signature choice', async () => {
+  const ran = []; const run = async (x) => ran.push(x);
+  const r10 = req('m-10', { payload: JSON.stringify({ note: 'mail route sample 1', ops }) });
+  const wrappedNote = JSON.stringify(r10).replace('mail route sample 1', 'mail\nroute sample\n1');
+  assert.equal(await processMessage({ from: { address: ALLOWED_SENDER }, text: `[[muse-cal v1]]\n${wrappedNote}` },
+    run, cfg, { ...dedupe(), now: NOW }), 'ran');
+  const r11 = req('m-11');
+  const wrappedSig = JSON.stringify(r11).replace(r11.sig, r11.sig.slice(0, 32) + '\n' + r11.sig.slice(32));
+  assert.ok(extractRequests(`[[muse-cal v1]]\n${wrappedSig}`).length > 1);
+  assert.equal(await processMessage({ from: { address: ALLOWED_SENDER }, text: `[[muse-cal v1]]\n${wrappedSig}` },
+    run, cfg, { ...dedupe(), now: NOW }), 'ran');
+  const r12 = req('m-12');
+  assert.equal(await processMessage({ from: { address: ALLOWED_SENDER }, text: [`[[muse-cal v1]]\n${JSON.stringify(r12)}`] },
+    run, cfg, { ...dedupe(), now: NOW }), 'ran');
+  assert.deepEqual(ran.map((x) => x.id), ['m-10', 'm-11', 'm-12']);
 });

@@ -439,17 +439,30 @@ const gh = (path, init = {}) => fetch('https://api.github.com/repos/' + REPO + p
 async function answer(text) { await gh(`/issues/${PR}/comments`, { method: 'POST', body: JSON.stringify({ body: OUT + '\n' + text }) }).catch(() => {}); }
 const save = () => writeFileSync(STATE, JSON.stringify({ lastId, since }));
 
-async function handle(c) {
-  const m = /```(?:json)?\s*([\s\S]*?)```/.exec(c.body);
-  let req;
-  try { req = JSON.parse(m ? m[1] : c.body.slice(c.body.indexOf(IN) + IN.length)); } catch { return answer(`request ${c.id}: not valid JSON, nothing changed`); }
+function refreshAuth() {
+  const s = vaultSecrets();
+  token = (s.WAKE_GH_TOKEN || '').trim();
+  const email = (s.ICLOUD_EMAIL || '').trim(), pass = (s.ICLOUD_APP_PASSWORD || '').trim();
+  auth = email && pass ? 'Basic ' + Buffer.from(email + ':' + pass).toString('base64') : '';
+  return !!auth;
+}
+// Run one calendar request {id, ops} and post the school-cal-done result to PR #293. Used by the PR comment
+// route below and by muse-cal.mjs (requests arriving in Muse's WhatsApp chat, 20 Dec).
+export async function handleOps(req, label) {
+  if (!refreshAuth()) { await answer(`request ${label}: the server does not hold the iCloud password yet, nothing changed`); return; }
   const ops = Array.isArray(req.ops) ? req.ops.slice(0, 20) : [];
   const res = [];
   for (const o of ops) {
     try { res.push({ ok: true, op: o.op, ...(await run(o)) }); } catch (e) { res.push({ ok: false, op: o.op, title: o.title || '', error: e.message }); }
   }
-  console.log(`[cal] request ${c.id}: ${res.filter((r) => r.ok).length}/${res.length} done`);
-  await answer(`request ${c.id}${req.id ? ' (' + req.id + ')' : ''}\n\`\`\`json\n${JSON.stringify(res, null, 1).slice(0, 60000)}\n\`\`\``);
+  console.log(`[cal] request ${label}: ${res.filter((r) => r.ok).length}/${res.length} done`);
+  await answer(`request ${label}${req.id ? ' (' + req.id + ')' : ''}\n\`\`\`json\n${JSON.stringify(res, null, 1).slice(0, 60000)}\n\`\`\``);
+}
+async function handle(c) {
+  const m = /```(?:json)?\s*([\s\S]*?)```/.exec(c.body);
+  let req;
+  try { req = JSON.parse(m ? m[1] : c.body.slice(c.body.indexOf(IN) + IN.length)); } catch { return answer(`request ${c.id}: not valid JSON, nothing changed`); }
+  await handleOps(req, c.id);
 }
 
 async function openBoxComment(c) {
@@ -465,11 +478,8 @@ async function openBoxComment(c) {
 }
 
 async function poll() {
-  const s = vaultSecrets();
-  token = (s.WAKE_GH_TOKEN || '').trim();
+  refreshAuth();
   if (!token) return;
-  const email = (s.ICLOUD_EMAIL || '').trim(), pass = (s.ICLOUD_APP_PASSWORD || '').trim();
-  auth = email && pass ? 'Basic ' + Buffer.from(email + ':' + pass).toString('base64') : '';
   if (!since) { since = new Date().toISOString(); lastId = 0; save(); } // first look ever: start from now, never replay old requests
   if (auth && Date.now() - lessonsAt > 3600_000) { lessonsAt = Date.now(); if (await fillLessons().catch((e) => { console.log('[cal] lessons: ' + e.message); return false; })) lessonsAt = Date.now() - 3600_000 + 120_000; }
   const r = await gh(`/issues/${PR}/comments?per_page=100&since=${encodeURIComponent(since)}`, { headers: etag ? { 'if-none-match': etag } : {} });

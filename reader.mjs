@@ -18,7 +18,8 @@ import { mkdirSync, rmSync, readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, createHash } from 'node:crypto';
 import { wakeAdd, wakeHello } from './wake.mjs';
-import { startCal } from './cal.mjs';
+import { startCal, handleOps } from './cal.mjs';
+import { maybeMuseCal, museJid } from './muse-cal.mjs';
 import { showMedia } from './show.mjs';
 
 const MODE = process.env.MODE || 'run';
@@ -193,6 +194,18 @@ function myVote(m, upd) {
 function take(m, live = false) {
   const chat = m.key?.remoteJid;
   if (!chat || chat.endsWith('@broadcast') || chat.endsWith('@newsletter') || !m.message || skip.has(chat)) return;
+  // 20 Dec (his ask: never tap an approval button): Muse's own WhatsApp chat with him can carry calendar
+  // requests ([[muse-cal v1]] + JSON, see muse-cal.mjs). That chat is private: nothing from it is saved or
+  // forwarded to PR #293, live messages only (history sync must never replay a request; ids also dedupe).
+  if (SERVER && MODE === 'run' && museJid() && chat === museJid()) {
+    if (live) {
+      let mm = m.message;
+      if (mm.ephemeralMessage) mm = mm.ephemeralMessage.message;
+      const text = mm.conversation || mm.extendedTextMessage?.text || '';
+      maybeMuseCal({ chat, fromMe: !!m.key.fromMe, text }, (req) => handleOps(req, 'muse-wa')).catch((e) => console.log('[muse-cal] ' + e.message));
+    }
+    return;
+  }
   // 16 Dec (his "Limit it" in the school-tracker channel): save ONLY the school chats on the list (keep), his own
   // messages in them included. A new chat is saved only after he says to add it. Until the list has loaded, the
   // skip list alone applies, so nothing is lost at start.

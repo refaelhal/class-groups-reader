@@ -11,3 +11,10 @@ Read-only reader for a student's own school WhatsApp groups, linked as a WhatsAp
 
 ## Merging
 PRs from `claude/*` branches merge by themselves once they are not a draft (`.github/workflows/auto-merge.yml`). Label `hold` keeps one open.
+
+## Calendar requests from Muse's WhatsApp chat
+Muse (the school doer since 20 Dec) can send calendar requests in its own WhatsApp chat with him instead of
+PR comments (GitHub writes need his approval tap; chat messages don't). Off unless `MUSE_WA_JID` (env or
+vault secret) is set to that chat's exact JID. Format: a message containing `[[muse-cal v1]]` and a fenced
+JSON block `{"id":"<unique>","ops":[...]}` — same ops as `school-cal`. Results post to PR #293 as
+`school-cal-done`. Nothing else from that private chat is saved, forwarded or logged.

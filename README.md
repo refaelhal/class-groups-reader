@@ -22,22 +22,23 @@ Discovery: while `MUSE_WA_JID` is unset, Muse can send `[[muse-cal-discover v1]]
 posts one rate-limited (1/hour) `<!-- muse-cal-discover v1 -->` comment to PR #293 with only the sender chat
 JID and timestamp, so Muse can set `MUSE_WA_JID` in the vault. Once set, discovery is fully disabled.
 
-## Calendar requests from Muse via a public page (no approval tap, nothing for him to set up)
+## Calendar requests from Muse via its public queue page (no approval tap, nothing for him to set up)
 Muse's WhatsApp chat does not reach this linked-device reader, and GitHub writes need his approval tap,
-so Muse publishes each pending calendar request on a public static page it controls and updates that
-page when a change is needed. This server polls the page every 30 s. Off unless both vault secrets
-(or env vars) are set: `MUSE_CAL_URL` (https URL of the page) and `MUSE_CAL_SECRET` (shared HMAC secret;
-Muse holds the same secret in its cron instructions). Page content, as plain text (e.g. inside `<pre>`):
+so Muse publishes pending calendar requests on a public static page it controls and updates that page
+when a change is needed. This server polls the page every 30 s, executing no JS. Off unless both vault
+secrets (or env vars) are set: `MUSE_CAL_URL` (https URL of the queue page) and `MUSE_CAL_SECRET`
+(shared HMAC secret; Muse holds the same secret in its cron instructions). The page HTML contains:
 
-    [[muse-cal v1]]
-    ```json
-    {"id":"<unique>","ops":[...],"sig":"<hex hmac>"}
-    ```
+    <script id="muse-cal-queue" type="application/json">
+    {"version":1,"updated_at":"...","requests":[{"id":"...","created_at":"...","expires_at":"...","payload":"...","sig":"..."}]}
+    </script>
 
-Same ops as `school-cal`, max 20. Signing, exactly: `sig = hex(HMAC-SHA256(secret, id + "\n" + JSON.stringify(ops)))`
-— the ops array re-serialized with `JSON.stringify`, no spaces, UTF-8. Unsigned or bad-signature payloads
-are rejected, so finding the public URL is not enough to inject calendar ops. Each id runs once (persisted,
-shared with the WhatsApp route); results post to PR #293 as `school-cal-done`, label `request muse-web (<id>)`.
-Setup is all Muse's: create/update the public page, generate the secret, put `MUSE_CAL_URL` +
-`MUSE_CAL_SECRET` in the vault via the locked-box route, keep the secret in its cron instructions, and
-verify with a signed `find` op. He creates no mailbox and supplies no password.
+`payload` is an exact JSON string `{"note":"...","ops":[...]}` — same ops as `school-cal`, max 20.
+Signing, exactly: `sig` is lowercase hex HMAC-SHA256 keyed with the secret over
+`"muse-cal-queue v1\n<id>\n<created_at>\n<expires_at>\n<payload>"` (UTF-8, payload byte-exact).
+Unsigned/bad-signature payloads are rejected, so finding the public URL is not enough to inject ops.
+Expired requests are skipped; each id runs once (persisted, shared with the WhatsApp route); results
+post to PR #293 as `school-cal-done`, label `request muse-web (<id>)`. Setup is all Muse's: publish and
+update the queue page, generate the secret, put `MUSE_CAL_URL` + `MUSE_CAL_SECRET` in the vault via the
+locked-box route, keep the secret in its cron instructions, verify with a signed `find` op. He creates
+no mailbox and supplies no password.

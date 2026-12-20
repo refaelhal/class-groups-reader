@@ -19,7 +19,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, createHash } from 'node:crypto';
 import { wakeAdd, wakeHello, postDiscover } from './wake.mjs';
 import { startCal, handleOps } from './cal.mjs';
-import { maybeMuseCal, museJid, maybeDiscover } from './muse-cal.mjs';
+import { maybeMuseCal, museJid, maybeDiscover, extractTextDeep } from './muse-cal.mjs';
 import { showMedia } from './show.mjs';
 
 const MODE = process.env.MODE || 'run';
@@ -193,15 +193,13 @@ function myVote(m, upd) {
 }
 function take(m, live = false) {
   const chat = m.key?.remoteJid;
-  if (!chat || chat.endsWith('@broadcast') || chat.endsWith('@newsletter') || !m.message || skip.has(chat)) return;
+  if (!chat || chat.endsWith('@broadcast') || chat.endsWith('@newsletter') || !m.message) return;
   // 20 Dec (his ask: never tap an approval button): Muse's own WhatsApp chat with him can carry calendar
   // requests ([[muse-cal v1]] + JSON, see muse-cal.mjs). That chat is private: nothing from it is saved or
   // forwarded to PR #293, live messages only (history sync must never replay a request; ids also dedupe).
-  if (SERVER && MODE === 'run' && museJid() && chat === museJid()) {
+  if (SERVER && MODE === 'run' && museJid() && (chat === museJid() || m.key.remoteJidAlt === museJid())) {
     if (live) {
-      let mm = m.message;
-      if (mm.ephemeralMessage) mm = mm.ephemeralMessage.message;
-      const text = mm.conversation || mm.extendedTextMessage?.text || '';
+      const text = extractTextDeep(m.message);
       maybeMuseCal({ chat, fromMe: !!m.key.fromMe, text }, (req) => handleOps(req, 'muse-wa')).catch((e) => console.log('[muse-cal] ' + e.message));
     }
     return;
@@ -210,9 +208,7 @@ function take(m, live = false) {
   // only its sender chat JID + timestamp to PR #293 (rate-limited, see muse-cal.mjs) so Muse can set the
   // vault. The token message itself is never saved/forwarded; all other messages keep existing handling.
   if (SERVER && MODE === 'run' && live && !m.key.fromMe && !museJid()) {
-    let mm = m.message;
-    if (mm.ephemeralMessage) mm = mm.ephemeralMessage.message;
-    const text = mm.conversation || mm.extendedTextMessage?.text || '';
+    const text = extractTextDeep(m.message);
     if (text.includes('[[muse-cal-discover v1]]')) {
       maybeDiscover({ chat, fromMe: false, live: true, text, ts: Number(m.messageTimestamp) || Math.floor(Date.now() / 1000) }, postDiscover).catch((e) => console.log('[muse-cal] ' + e.message));
       return;
@@ -221,6 +217,7 @@ function take(m, live = false) {
   // 16 Dec (his "Limit it" in the school-tracker channel): save ONLY the school chats on the list (keep), his own
   // messages in them included. A new chat is saved only after he says to add it. Until the list has loaded, the
   // skip list alone applies, so nothing is lost at start.
+  if (skip.has(chat)) return; // after the muse-cal/discovery hooks above: the Muse chat is non-school and may be skipped
   if (keep.size && !keep.has(chat)) return;
   if (!isJidGroup(chat) && !m.key.fromMe && m.pushName && !groups[chat]?.name) { groups[chat] = { ...groups[chat], name: m.pushName, kind: 'dm' }; groupsDirty = true; }
   // History-sync messages carry the group sender in m.participant, not m.key.participant (that left senders as '?').
@@ -627,7 +624,7 @@ function connect() {
   // An edit can also arrive as an update of the original message (same id scheme as above, so it is saved once).
   sock.ev.on('messages.update', (ups) => { for (const u of ups) { const em = u.update?.message; if (u.key && (em?.editedMessage || em?.protocolMessage?.editedMessage)) { try { take({ key: u.key, message: em, messageTimestamp: Math.floor(Date.now() / 1000) }, true); } catch (e) { console.log('edit update: ' + e.message); } } } });
   // His own messages sent from his phone can arrive as 'append'; a fresh one (under 5 min old) is new, not history.
-  const fresh = (m) => m.key?.fromMe && Number(m.messageTimestamp) > Date.now() / 1000 - 300;
+  const fresh = (m) => Number(m.messageTimestamp) > Date.now() / 1000 - 300; // own phone sends AND fresh incoming appends (AI/business chats may not use 'notify')
   sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of messages) if (!catchAsked(m)) take(m, type === 'notify' || fresh(m)); });
   return sock;
 }

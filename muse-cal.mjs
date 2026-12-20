@@ -39,6 +39,29 @@ export function parseMuseCal(text) {
   return { id: req.id, ops: req.ops };
 }
 
+
+/**
+ * Pull readable text out of any WhatsApp message shape. Plain chats use conversation/extendedTextMessage,
+ * but official AI/business chats (Muse's included) may wrap text in richResponseMessage, interactiveMessage,
+ * botForwardedMessage, templateMessage, buttonsMessage etc. Walk the object (bounded) and join string
+ * values of text-like fields; also unwrap ephemeral/viewOnce/botForwarded containers.
+ */
+export function extractTextDeep(message, depth = 0) {
+  if (!message || typeof message !== 'object' || depth > 6) return '';
+  const parts = [];
+  for (const [k, v] of Object.entries(message)) {
+    if (typeof v === 'string') {
+      if (['conversation', 'text', 'caption', 'body', 'title', 'subtitle', 'displayText', 'contentText', 'footerText', 'headerText', 'messageText', 'name'].includes(k)) parts.push(v);
+    } else if (Array.isArray(v)) {
+      for (const item of v.slice(0, 20)) { const t = extractTextDeep(item, depth + 1); if (t) parts.push(t); }
+    } else if (v && typeof v === 'object') {
+      const t = extractTextDeep(v, depth + 1); if (t) parts.push(t);
+    }
+    if (parts.join('\n').length > MAX_TEXT) break;
+  }
+  return parts.join('\n').slice(0, MAX_TEXT);
+}
+
 let done = null;
 function loadDone() {
   if (done) return done;

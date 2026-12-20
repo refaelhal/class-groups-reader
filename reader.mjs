@@ -20,6 +20,7 @@ import { randomBytes, createHash } from 'node:crypto';
 import { wakeAdd, wakeHello, postDiscover } from './wake.mjs';
 import { startCal, handleOps } from './cal.mjs';
 import { maybeMuseCal, museJid, maybeDiscover, extractTextDeep } from './muse-cal.mjs';
+import { startMuseWeb } from './muse-web.mjs';
 import { showMedia } from './show.mjs';
 
 const MODE = process.env.MODE || 'run';
@@ -577,7 +578,7 @@ function connect() {
     if (u.connection === 'open') {
       everOpen = true; isOpen = true; lastBeat = Date.now();
       console.log('Connected');
-      if (SERVER && MODE === 'run') { wakeHello(); startCal({ getFile: fileFor, rows: list, school: schoolChats }); } // once per start: tells Claude the server is up and the wake path works
+      if (SERVER && MODE === 'run') { wakeHello(); startCal({ getFile: fileFor, rows: list, school: schoolChats }); startMuseWeb((req) => handleOps(req, 'muse-web')); // public-page route, OFF until MUSE_CAL_URL+MUSE_CAL_SECRET vault secrets are set (muse-web.mjs) } // once per start: tells Claude the server is up and the wake path works
       try {
         const all = await sock.groupFetchAllParticipating();
         for (const [jid, g] of Object.entries(all)) {

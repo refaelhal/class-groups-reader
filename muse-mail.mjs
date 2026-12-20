@@ -34,8 +34,7 @@ export function mailConfig(env = process.env, vault = null) {
   return { address, password, secret };
 }
 
-/** Extract the signed request JSON object after the marker. Returns object or null. */
-export function extractRequest(body) {
+function extractRaw(body) {
   if (!body || typeof body !== 'string' || body.length > 100_000) return null;
   const at = body.indexOf(MARKER);
   if (at < 0) return null;
@@ -48,17 +47,67 @@ export function extractRequest(body) {
   return null;
 }
 
-/** Plain-text body of a mail.tm message, falling back to de-tagged HTML when text is empty/markerless. */
-export function messageText(msg) {
-  const text = typeof msg?.text === 'string' ? msg.text : '';
-  if (text.includes(MARKER)) return text;
-  const html = Array.isArray(msg?.html) ? msg.html.join('\n') : (typeof msg?.html === 'string' ? msg.html : '');
-  if (!html) return text;
-  const plain = html
-    .replace(/<br\s*\/?>/gi, '\n').replace(/<\/div>/gi, '\n').replace(/<[^>]+>/g, '')
-    .replace(/&quot;/g, '"').replace(/&#0?39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+function decodeEntities(s) {
+  return s.replace(/&quot;/g, '"').replace(/&#0?34;/g, '"').replace(/&#x22;/gi, '"')
+    .replace(/&#0?39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>')
     .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&');
-  return plain.includes(MARKER) ? plain : text;
+}
+
+/**
+ * All distinct candidate requests in a body, best first. Gmail wraps the long JSON line in the
+ * text/plain part, turning spaces inside string values into literal newlines (captured from
+ * mail.tm 20 Dec: text 333 chars, payload note "mail\nroute sample\n1", same length as sent) —
+ * raw JSON.parse then fails on the control characters and the request was rejected 'ignored'.
+ * Variants repair that wrap (newline back to the space it replaced, or removed when the break
+ * landed inside a token like sig); callers pick the candidate whose signature verifies, so a
+ * wrong repair can never run. Entity-encoded bodies are decoded as a further fallback.
+ */
+export function extractRequests(body) {
+  if (!body || typeof body !== 'string' || body.length > 100_000) return [];
+  const decoded = decodeEntities(body);
+  const variants = [body,
+    body.replace(/\r\n|\r|\n/g, ' '),
+    body.replace(/\r\n|\r|\n/g, ''),
+    decoded,
+    decoded.replace(/\r\n|\r|\n/g, ' '),
+    body.replace(/[\u00ad\u200b\ufeff]/g, '')];
+  const out = [], seen = new Set();
+  for (const v of variants) {
+    const o = extractRaw(v);
+    if (!o) continue;
+    const k = JSON.stringify(o);
+    if (seen.has(k)) continue;
+    seen.add(k); out.push(o);
+  }
+  return out;
+}
+
+/** Extract the signed request JSON object after the marker. Returns object or null. */
+export function extractRequest(body) { return extractRequests(body)[0] ?? null; }
+
+/** mail.tm field as text: text is a string, html a list of strings; accept either for both. */
+function fieldText(v) {
+  return Array.isArray(v) ? v.filter((x) => typeof x === 'string').join('\n') : (typeof v === 'string' ? v : '');
+}
+
+function htmlPlain(msg) {
+  const html = fieldText(msg?.html);
+  if (!html) return '';
+  return decodeEntities(html.replace(/<br\s*\/?>/gi, '\n').replace(/<\/div>/gi, '\n').replace(/<[^>]+>/g, ''));
+}
+
+/**
+ * Plain-text body of a mail.tm message. Text wins only when it parses exactly as sent: Gmail's
+ * text/plain part line-wraps the JSON (see extractRequests) while its HTML part carries the
+ * same JSON unwrapped, so a marker-bearing but unparseable text must fall back to the HTML
+ * instead of being returned as-is (that was the 20 Dec 'ignored' rejection).
+ */
+export function messageText(msg) {
+  const text = fieldText(msg?.text);
+  if (text.includes(MARKER) && extractRaw(text)) return text;
+  const plain = htmlPlain(msg);
+  if (plain.includes(MARKER)) return plain;
+  return text || plain;
 }
 
 /** Sender email from mail.tm's {address,name} (or a bare string), lowercased. */
@@ -76,15 +125,25 @@ export async function processMessage(msg, runOps, cfg, deps = {}) {
     // A marker-bearing rejection must not vanish silently (20 Dec: two test mails were consumed
     // and deleted with no trace). Report status/shape only — never body content or secrets.
     if (body.includes(MARKER) && deps.onReject) {
-      try { await deps.onReject({ status, id, from: senderAddress(msg), textLen: (msg?.text || '').length, htmlLen: (Array.isArray(msg?.html) ? msg.html.join('') : msg?.html || '').length }); } catch {}
+      try { await deps.onReject({ status, id, from: senderAddress(msg), textLen: fieldText(msg?.text).length, htmlLen: fieldText(msg?.html).length }); } catch {}
     }
     console.log(`[muse-mail] rejected ${status}${id ? ' ' + id : ''}`);
     return status;
   };
   if (senderAddress(msg) !== ALLOWED_SENDER) return reject('bad-sender');
-  const req = extractRequest(body);
-  const parsed = req && parseRequest(req);
-  if (!parsed) return reject('ignored', req?.id || '');
+  // Candidates from every body shape/repair; the one whose signature verifies wins, so a
+  // line-wrap repair that guesses wrong (space vs removal) cannot shadow the exact request.
+  const candidates = [], seenCand = new Set();
+  for (const b of [body, fieldText(msg?.text), htmlPlain(msg)]) {
+    for (const c of extractRequests(b)) {
+      const k = JSON.stringify(c);
+      if (seenCand.has(k)) continue;
+      seenCand.add(k); candidates.push(c);
+    }
+  }
+  const parsedCands = candidates.map((c) => ({ req: c, parsed: parseRequest(c) })).filter((x) => x.parsed);
+  if (!parsedCands.length) return reject('ignored', candidates[0]?.id || '');
+  const { req, parsed } = parsedCands.find((x) => verifySig(x.req, cfg.secret)) || parsedCands[0];
   const seen = deps.alreadyDone || alreadyDone;
   const mark = deps.markDone || markDone;
   const now = deps.now !== undefined ? deps.now : Date.now();

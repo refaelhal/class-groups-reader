@@ -275,6 +275,31 @@ async function attachTexts(ev) {
   }
   return out;
 }
+// 20 Dec (his "show me the exact page"): return a school file's bytes, base64 in chunks, so the agent can
+// render the original page itself. Sources: a WhatsApp message file (msg) or an event attachment
+// (calendar+date+title/uid+name). Chunk by byte offset; caller reassembles. Read-only.
+async function attachBuf(ev, name) {
+  for (const line of ev.split(/\r?\n/).filter((l) => /^ATTACH[;:]/.test(l))) {
+    const i = line.search(/:(?=[^"]*("[^"]*"[^"]*)*$)/);
+    const params = line.slice(0, i), value = line.slice(i + 1).trim();
+    const n = (/(?:FILENAME|X-APPLE-FILENAME)=("?)([^";:]+)\1/i.exec(params) || [])[2] || '';
+    let dec = n; try { dec = decodeURIComponent(n); } catch {}
+    if (name && dec !== name && n !== name) continue;
+    return { name: dec || name || 'file', buf: await fileBytes(params, value) };
+  }
+  throw new Error('no attachment "' + (name || '') + '" on that event');
+}
+async function fileBin(o) {
+  let f;
+  if (o.msg) { const { chat, id } = msgRef(o.msg); f = await hooks.getFile(chat, id, o); }
+  else if (o.calendar && o.date) { const e = await findOne(o); f = await attachBuf(e.ev, o.name); f.mime = ''; f.source = 'calendar'; }
+  else throw new Error('filebin needs msg, or calendar+date+title+name');
+  const total = f.buf.length, offset = Math.max(0, o.offset || 0);
+  const budget = Math.min(Math.max(1000, o.budget || 30000), 45000); // base64 chars; GitHub comment limit
+  const bytes = Math.floor(budget / 4) * 3;
+  const slice = f.buf.subarray(offset, offset + bytes);
+  return { name: f.name, mime: f.mime || '', source: f.source || '', bytes: total, offset, next: offset + slice.length < total ? offset + slice.length : null, b64: slice.toString('base64') };
+}
 async function findOne(o) {
   const list = (await eventsOn(o.calendar, o.date)).filter((e) => (o.uid ? prop(e.ev, 'UID')?.value === o.uid : norm(summary(e)) === norm(o.title)));
   if (!list.length) throw new Error(`no event "${o.title || o.uid}" on ${o.date} in ${o.calendar}`);
@@ -307,6 +332,7 @@ async function run(o) {
     const f = await hooks.getFile(chat, id, o);
     return { name: f.name, mime: f.mime, bytes: f.buf.length, source: f.source, text: (await fileText(f.buf, f.name)).slice(o.offset || 0, (o.offset || 0) + (o.budget || 40000)) };
   }
+  if (o.op === 'filebin') return fileBin(o);
   if (o.op === 'add') {
     if (!o.title || !o.start) throw new Error('add needs title and start');
     const uid = 'school-wa-' + randomUUID();
@@ -512,4 +538,4 @@ export function startCal(h) {
   tick(); setInterval(tick, 5_000); // 17 Dec: every 5 s (was 20); an unchanged answer (304) costs no GitHub calls
   console.log('[cal] watching for calendar requests');
 }
-export const _test = { lessonsFor, ilToUtc, fold, esc, setProp, times, wrap, run, describe, setHooks: (h) => { hooks = h; }, dispositions, attachNames };
+export const _test = { lessonsFor, ilToUtc, fold, esc, setProp, times, wrap, run, describe, setHooks: (h) => { hooks = h; }, dispositions, attachNames, fileBin };

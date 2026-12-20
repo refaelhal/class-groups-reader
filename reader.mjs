@@ -17,7 +17,8 @@ import { createInterface } from 'node:readline';
 import { mkdirSync, rmSync, readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, createHash } from 'node:crypto';
-import { wakeAdd, wakeHello, postDiscover } from './wake.mjs';
+import { wakeAdd, wakeHello, wakeHelloAgain, postDiscover } from './wake.mjs';
+import { isZombie, backoffMs, isCatchUpNew, PROBE_MS, PROBE_TIMEOUT_MS } from './watchdog.mjs';
 import { startCal, handleOps, postDone } from './cal.mjs';
 import { maybeMuseCal, museJid, maybeDiscover, extractTextDeep } from './muse-cal.mjs';
 import { startMuseWeb } from './muse-web.mjs';
@@ -193,6 +194,7 @@ function myVote(m, upd) {
   }
   return null;
 }
+const forwardedIds = new Set(); // chat:id already sent to Claude this run (catch-up dedupe)
 function take(m, live = false) {
   const chat = m.key?.remoteJid;
   if (!chat || chat.endsWith('@broadcast') || chat.endsWith('@newsletter') || !m.message) return;
@@ -260,6 +262,10 @@ function take(m, live = false) {
   const secret = m.message?.messageContextInfo?.messageSecret || msg.messageContextInfo?.messageSecret;
   if (rec.poll && secret && !polls[m.key.id]) savePoll(m.key.id, { chat, ts: rec.ts, title: text, options: rec.poll, secret: Buffer.from(secret).toString('base64'), creators: [author, authorAlt].filter(Boolean) });
   if (!live) return; // 17 Dec: history is not copied any more; only new messages matter
+  const fwdKey = chat + ':' + rec.id;
+  if (forwardedIds.has(fwdKey)) return;
+  forwardedIds.add(fwdKey);
+  if (forwardedIds.size > 5000) forwardedIds.clear();
   if (keep.has(chat)) noteLast(chat, m, rec.ts);
   // 17 Dec (his "Make all six"): the alert goes out at once; a photo, video, voice note or file follows with its details
   // (picture saved for Claude, transcript, file text) as a second note once they are ready.
@@ -554,7 +560,36 @@ console.log('WhatsApp Web version: ' + (version ? version.join('.') : 'default')
 let stop = false, loggedOut = false, everOpen = false, codeAsked = 0;
 let isOpen = false, lastBeat = Date.now();
 let curSock = null;
+let probeFails = 0, wdAttempt = 0, wdTripped = false, reconnectTimer = null, catchUpUntil = 0;
+const beat = () => { lastBeat = Date.now(); };
+// Ask his phone for recent history of each school chat; the history handler forwards
+// only what is newer than the last forwarded message (see messaging-history.set).
+function catchUp(sock) {
+  catchUpUntil = Date.now() + 3 * 60_000;
+  for (const chat of keep) {
+    const a = { id: '3EB0' + randomBytes(9).toString('hex').toUpperCase(), fromMe: true, ts: Math.floor(Date.now() / 1000) };
+    sock.fetchMessageHistory(30, { remoteJid: chat, id: a.id, fromMe: true }, a.ts * 1000).catch((e) => console.log('[watchdog] catch-up ask: ' + e.message));
+  }
+}
+function forceReconnect(why) {
+  console.log('[watchdog] ' + why + ' — forcing reconnect');
+  wdTripped = true; isOpen = false; probeFails = 0;
+  const old = curSock;
+  try { old?.end(new Error('watchdog: ' + why)); } catch {}
+  if (!reconnectTimer) reconnectTimer = setTimeout(() => { reconnectTimer = null; if (!stop) connect(); }, backoffMs(wdAttempt++));
+}
+// Probe + silence check. fetchBlocklist is a light read-only round trip: success proves
+// the socket is alive even on a quiet night; a zombie hangs or errors.
+if (SERVER && MODE === 'run') setInterval(async () => {
+  if (!isOpen || stop || !curSock) return;
+  try {
+    await Promise.race([curSock.fetchBlocklist(), new Promise((_, no) => setTimeout(() => no(new Error('probe timeout')), PROBE_TIMEOUT_MS))]);
+    probeFails = 0; beat();
+  } catch (e) { probeFails++; console.log('[watchdog] probe failed (' + probeFails + '): ' + e.message); }
+  if (isZombie({ now: Date.now(), lastBeat, isOpen, probeFails })) forceReconnect('zombie socket (silent ' + Math.round((Date.now() - lastBeat) / 60000) + 'm, probeFails ' + probeFails + ')');
+}, PROBE_MS).unref();
 function connect() {
+  const gen = (connect.gen = (connect.gen || 0) + 1);
   const sock = curSock = makeWASocket({
     auth: state,
     ...(version ? { version } : {}),
@@ -569,6 +604,8 @@ function connect() {
     getMessage: async () => undefined,
     qrTimeout: 170_000, // keeps each pairing code valid for almost 3 minutes
   });
+  // Watchdog: any WhatsApp event proves the socket is alive.
+  for (const ev of ['creds.update', 'connection.update', 'messages.upsert', 'messages.update', 'messaging-history.set', 'contacts.update', 'contacts.upsert', 'groups.update', 'labels.edit', 'labels.association', 'presence.update', 'chats.update', 'message-receipt.update']) sock.ev.on(ev, beat);
   sock.ev.on('creds.update', saveCreds);
   sock.ev.on('connection.update', async (u) => {
     if (MODE === 'pair' && u.qr && !state.creds.registered && Date.now() - codeAsked > 150_000) {
@@ -577,9 +614,9 @@ function connect() {
       await postCode(code.match(/.{1,4}/g).join('-'));
     }
     if (u.connection === 'open') {
-      everOpen = true; isOpen = true; lastBeat = Date.now();
+      everOpen = true; isOpen = true; lastBeat = Date.now(); probeFails = 0; wdAttempt = 0;
       console.log('Connected');
-      if (SERVER && MODE === 'run') { wakeHello(); startCal({ getFile: fileFor, rows: list, school: schoolChats }); startMuseWeb((req) => handleOps(req, 'muse-web')); startMuseMail((req) => handleOps(req, 'muse-mail'), (r) => postDone(`request muse-mail${r.id ? ' (' + r.id + ')' : ''}: rejected ${r.status}, from ${r.from || '?'}, text ${r.textLen} chars, html ${r.htmlLen} chars, nothing changed`)); } // once per start: hello tells Claude the server is up; startCal + startMuseWeb (public-page route, OFF until MUSE_CAL_URL+MUSE_CAL_SECRET vault secrets are set)
+      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock); startCal({ getFile: fileFor, rows: list, school: schoolChats }); startMuseWeb((req) => handleOps(req, 'muse-web')); startMuseMail((req) => handleOps(req, 'muse-mail'), (r) => postDone(`request muse-mail${r.id ? ' (' + r.id + ')' : ''}: rejected ${r.status}, from ${r.from || '?'}, text ${r.textLen} chars, html ${r.htmlLen} chars, nothing changed`)); } // once per start: hello tells Claude the server is up; startCal + startMuseWeb (public-page route, OFF until MUSE_CAL_URL+MUSE_CAL_SECRET vault secrets are set)
       try {
         const all = await sock.groupFetchAllParticipating();
         for (const [jid, g] of Object.entries(all)) {
@@ -603,7 +640,7 @@ function connect() {
       console.log('Closed: ' + code);
       isOpen = false;
       if (code === DisconnectReason.loggedOut) { loggedOut = true; stop = true; return; }
-      if (!stop) setTimeout(connect, 3000);
+      if (!stop && gen === connect.gen && !reconnectTimer) reconnectTimer = setTimeout(() => { reconnectTimer = null; if (!stop && !isOpen) connect(); }, wdTripped ? backoffMs(wdAttempt++) : 3000);
     }
   });
   sock.ev.on('labels.edit', (l) => { labels[l.id] = { ...labels[l.id], name: l.name, deleted: !!l.deleted, chats: labels[l.id]?.chats || [] }; groupsDirty = true; });
@@ -621,7 +658,14 @@ function connect() {
   sock.ev.on('messaging-history.set', ({ chats, contacts, messages, syncType }) => {
     contactNames(contacts || []);
     for (const c of chats || []) if (c.id && c.name && !groups[c.id]?.name) { groups[c.id] = { ...groups[c.id], name: c.name, kind: isJidGroup(c.id) ? 'group' : 'dm' }; groupsDirty = true; }
-    for (const m of messages || []) if (!catchAsked(m)) take(m); // only his poll secrets and names come from history; nothing is alerted
+    for (const m of messages || []) {
+      if (catchAsked(m)) continue;
+      // Catch-up after a (watchdog) reconnect: a school message newer than the last one
+      // forwarded for that chat was missed while the socket was a zombie/down — send it now.
+      const chat = m.key?.remoteJid;
+      const missed = SERVER && MODE === 'run' && Date.now() < catchUpUntil && chat && keep.has(chat) && isCatchUpNew({ ts: m.messageTimestamp, lastTs: lastKey[chat]?.ts || 0, now: Date.now() });
+      take(m, !!missed);
+    }
   });
   // An edit can also arrive as an update of the original message (same id scheme as above, so it is saved once).
   sock.ev.on('messages.update', (ups) => { for (const u of ups) { const em = u.update?.message; if (u.key && (em?.editedMessage || em?.protocolMessage?.editedMessage)) { try { take({ key: u.key, message: em, messageTimestamp: Math.floor(Date.now() / 1000) }, true); } catch (e) { console.log('edit update: ' + e.message); } } } });

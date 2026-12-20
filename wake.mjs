@@ -121,6 +121,8 @@ async function serverType() {
   } catch { return `Server type: unknown (${arch()}, ${cpus().length} CPU)`; }
 }
 let helloSent = false;
+/** After a watchdog-forced reconnect (zombie socket), hello again so Claude knows it recovered. */
+export function wakeHelloAgain() { helloSent = false; return wakeHello(); }
 export async function wakeHello() {
   if (helloSent) return;
   const token = (vaultSecrets().WAKE_GH_TOKEN || '').trim();

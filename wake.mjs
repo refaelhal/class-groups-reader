@@ -136,3 +136,20 @@ export async function wakeHello() {
     console.log('[wake] hello ' + r.status);
   } catch (e) { console.log('[wake] hello ' + e.message); }
 }
+
+// One-time muse-cal discovery (20 Dec, see muse-cal.mjs): while MUSE_WA_JID is unset, a live message with
+// the discovery token makes us post only the sender chat JID + timestamp here, so Muse can configure the
+// vault. Same key/path as every other comment on PR #293; no message content is included.
+export async function postDiscover(chat, ts) {
+  const token = (vaultSecrets().WAKE_GH_TOKEN || '').trim();
+  if (!token) { console.log('[wake] discovery: no WAKE_GH_TOKEN in the vault yet; not sent'); return false; }
+  const when = new Date((Number(ts) || Math.floor(Date.now() / 1000)) * 1000).toISOString();
+  const body = `<!-- muse-cal-discover v1 -->\nMuse WhatsApp chat JID: \`${chat}\`\nMessage timestamp: ${when}\nNot a school message. Set this as MUSE_WA_JID in the vault to enable the muse-cal route; discovery then turns off.`;
+  const r = await fetch(`https://api.github.com/repos/${REPO}/issues/${PR}/comments`, {
+    method: 'POST',
+    headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'user-agent': 'wa-reader', 'content-type': 'application/json' },
+    body: JSON.stringify({ body }), signal: AbortSignal.timeout(20_000),
+  });
+  console.log('[wake] discovery ' + r.status);
+  return r.ok;
+}

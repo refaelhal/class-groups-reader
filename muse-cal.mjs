@@ -14,6 +14,9 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { vaultSecrets } from './vault.mjs';
 
 export const MARKER = '[[muse-cal v1]]';
+export const DISCOVER_TOKEN = '[[muse-cal-discover v1]]';
+const DISCOVER_FILE = (process.env.WA_DIR || '/tmp') + '/muse-cal-discover.json';
+const DISCOVER_EVERY_MS = 3600_000; // at most one discovery post per hour
 const DONE_FILE = (process.env.WA_DIR || '/tmp') + '/muse-cal-done.json';
 const MAX_TEXT = 30_000;
 
@@ -65,5 +68,30 @@ export async function maybeMuseCal({ chat, fromMe, text }, runOps) {
   markDone(req.id); // mark first: a crash mid-run must not replay calendar changes
   console.log(`[muse-cal] request ${req.id}: ${req.ops.length} op(s)`);
   try { await runOps(req); } catch (e) { console.log('[muse-cal] ' + e.message); }
+  return true;
+}
+
+/**
+ * One-time discovery (20 Dec): MUSE_WA_JID is not set yet and he cannot find Muse's WhatsApp number/JID
+ * from his phone. While unconfigured, a live incoming message containing DISCOVER_TOKEN makes the server
+ * post ONE comment to PR #293 with only the sender chat JID + timestamp, so Muse can read it and set
+ * MUSE_WA_JID in the vault. No message content beyond the token is read, saved or forwarded; the chat's
+ * other messages keep the existing non-school handling. Rate-limited to one post per hour (persisted on
+ * disk, marked before posting so a crash/repeat cannot spam), and fully disabled once MUSE_WA_JID is set.
+ * Returns true if the token message was consumed (caller must not forward/save it), false otherwise.
+ * post(chat, tsSeconds) posts the comment; injected by reader.mjs from wake.mjs.
+ */
+export async function maybeDiscover({ chat, fromMe, live, text, ts }, post, opts = {}) {
+  const configured = opts.jid !== undefined ? opts.jid : museJid();
+  if (configured) return false; // discovery is fully disabled once MUSE_WA_JID is set
+  if (!live || fromMe || !chat || !text || text.length > MAX_TEXT || !text.includes(DISCOVER_TOKEN)) return false;
+  const file = opts.file || DISCOVER_FILE;
+  const now = opts.now !== undefined ? opts.now : Date.now();
+  let lastAt = 0;
+  try { lastAt = Number(JSON.parse(readFileSync(file, 'utf8')).lastAt) || 0; } catch {}
+  if (now - lastAt < DISCOVER_EVERY_MS) { console.log('[muse-cal] discovery ignored (rate limit)'); return true; }
+  try { mkdirSync(file.slice(0, file.lastIndexOf('/')), { recursive: true }); writeFileSync(file, JSON.stringify({ lastAt: now }), { mode: 0o600 }); } catch {}
+  console.log('[muse-cal] discovery token seen; posting sender chat JID to PR #293'); // never log the JID itself
+  try { await post(chat, ts); } catch (e) { console.log('[muse-cal] discovery post: ' + e.message); }
   return true;
 }

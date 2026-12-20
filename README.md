@@ -42,3 +42,24 @@ post to PR #293 as `school-cal-done`, label `request muse-web (<id>)`. Setup is 
 update the queue page, generate the secret, put `MUSE_CAL_URL` + `MUSE_CAL_SECRET` in the vault via the
 locked-box route, keep the secret in its cron instructions, verify with a signed `find` op. He creates
 no mailbox and supplies no password.
+
+
+## Calendar requests from Muse via mail.tm mailbox (no approval tap after one lasting allow)
+GitHub writes and artifact-share ask for his approval every time, so Muse's watch sends calendar
+requests by Gmail to a dedicated mailbox Muse created itself; this server polls it every 30 s via
+the mail.tm API. Mailbox service: [mail.tm](https://mail.tm) (attribution per their terms).
+Off unless vault secrets (or env vars) are set: `MUSE_MAIL_ADDRESS`, `MUSE_MAIL_PASSWORD`, and
+`MUSE_CAL_SECRET` (shared HMAC secret, same as the queue-page route). A message counts only when
+the sender is exactly `refaelhalevy2010@gmail.com` AND the signature verifies, so spoofing the
+sender is not enough. Email format Muse sends — subject anything, body:
+
+    [[muse-cal v1]]
+    {"id":"...","created_at":"...","expires_at":"...","payload":"...","sig":"..."}
+
+`payload` is an exact JSON string `{"note":"...","ops":[...]}` — same ops as `school-cal`, max 20.
+Signing, exactly: `sig` is lowercase hex HMAC-SHA256 keyed with `MUSE_CAL_SECRET` over
+`"muse-cal-queue v1\n<id>\n<created_at>\n<expires_at>\n<payload>"` (UTF-8, payload byte-exact).
+Expired requests are skipped; each id runs once (persisted, shared dedupe store); processed
+messages are deleted from the mailbox; results post to PR #293 as `school-cal-done`, label
+`request muse-mail (<id>)`. Setup is all Muse's: create the mailbox, put the three secrets in the
+vault via the locked-box route, send with a lasting allow on the Gmail send. He sets up nothing.

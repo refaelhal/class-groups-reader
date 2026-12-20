@@ -1,7 +1,7 @@
 // Run: WA_DIR=$(mktemp -d) MUSE_WA_JID=123@s.whatsapp.net node --test muse-cal.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert';
-import { parseMuseCal, maybeMuseCal } from './muse-cal.mjs';
+import { parseMuseCal, maybeMuseCal, extractTextDeep } from './muse-cal.mjs';
 
 const msg = (id) => 'עדכנתי ביומן 🗓️\n[[muse-cal v1]]\n```json\n' + JSON.stringify({ id, ops: [{ op: 'find', calendar: 'School', date: '2026-12-21' }] }) + '\n```';
 
@@ -57,4 +57,13 @@ test('discovery: token posts sender JID once, rate-limited, off when configured'
   // once MUSE_WA_JID is set, discovery is fully disabled
   assert.equal(await maybeDiscover(base, post, { jid: '555@s.whatsapp.net', file, now: t0 + 3 * 3600_000 }), false);
   assert.equal(posts.length, 2);
+});
+
+test('extractTextDeep finds text in AI/business message shapes', () => {
+  assert.ok(extractTextDeep({ conversation: 'hi [[muse-cal-discover v1]]' }).includes('[[muse-cal-discover v1]]'));
+  assert.ok(extractTextDeep({ richResponseMessage: { submessages: [{ messageType: 2, messageText: 'x [[muse-cal-discover v1]]' }] } }).includes('[[muse-cal-discover v1]]'));
+  assert.ok(extractTextDeep({ botForwardedMessage: { message: { richResponseMessage: { submessages: [{ text: '[[muse-cal-discover v1]]' }] } } } }).includes('[[muse-cal-discover v1]]'));
+  assert.ok(extractTextDeep({ interactiveMessage: { body: { text: '[[muse-cal-discover v1]]' } } }).includes('[[muse-cal-discover v1]]'));
+  assert.equal(extractTextDeep({ protocolMessage: { type: 0 } }), '');
+  assert.equal(extractTextDeep(null), '');
 });

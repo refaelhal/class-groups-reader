@@ -18,7 +18,7 @@ import { mkdirSync, rmSync, readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, createHash } from 'node:crypto';
 import { wakeAdd, wakeHello, postDiscover } from './wake.mjs';
-import { startCal, handleOps } from './cal.mjs';
+import { startCal, handleOps, postDone } from './cal.mjs';
 import { maybeMuseCal, museJid, maybeDiscover, extractTextDeep } from './muse-cal.mjs';
 import { startMuseWeb } from './muse-web.mjs';
 import { startMuseMail } from './muse-mail.mjs';
@@ -579,7 +579,7 @@ function connect() {
     if (u.connection === 'open') {
       everOpen = true; isOpen = true; lastBeat = Date.now();
       console.log('Connected');
-      if (SERVER && MODE === 'run') { wakeHello(); startCal({ getFile: fileFor, rows: list, school: schoolChats }); startMuseWeb((req) => handleOps(req, 'muse-web')); startMuseMail((req) => handleOps(req, 'muse-mail')); } // once per start: hello tells Claude the server is up; startCal + startMuseWeb (public-page route, OFF until MUSE_CAL_URL+MUSE_CAL_SECRET vault secrets are set)
+      if (SERVER && MODE === 'run') { wakeHello(); startCal({ getFile: fileFor, rows: list, school: schoolChats }); startMuseWeb((req) => handleOps(req, 'muse-web')); startMuseMail((req) => handleOps(req, 'muse-mail'), (r) => postDone(`request muse-mail${r.id ? ' (' + r.id + ')' : ''}: rejected ${r.status}, from ${r.from || '?'}, text ${r.textLen} chars, html ${r.htmlLen} chars, nothing changed`)); } // once per start: hello tells Claude the server is up; startCal + startMuseWeb (public-page route, OFF until MUSE_CAL_URL+MUSE_CAL_SECRET vault secrets are set)
       try {
         const all = await sock.groupFetchAllParticipating();
         for (const [jid, g] of Object.entries(all)) {

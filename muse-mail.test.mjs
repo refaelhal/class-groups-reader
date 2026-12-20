@@ -1,7 +1,7 @@
 // node --test muse-mail.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mailConfig, extractRequest, processMessage, pollMailOnce, ALLOWED_SENDER } from './muse-mail.mjs';
+import { mailConfig, extractRequest, processMessage, pollMailOnce, messageText, senderAddress, ALLOWED_SENDER } from './muse-mail.mjs';
 import { signRequest } from './muse-web.mjs';
 
 const SECRET = 'test-secret';
@@ -61,4 +61,31 @@ test('pollMailOnce auths, fetches, runs, deletes (mocked fetch)', async () => {
   assert.deepEqual(await pollMailOnce(async (r) => ran.push(r), { cfg, fetchImpl, ...dedupe(), now: NOW }), ['ran']);
   assert.deepEqual(ran, [{ id: 'm-5', ops }]);
   assert.ok(calls.some((c) => c.startsWith('DELETE ')));
+});
+
+test('html-only body (Gmail multipart) still runs; sender shapes parsed', async () => {
+  const r = req('m-6');
+  const esc = JSON.stringify(r).replace(/"/g, '&quot;');
+  const htmlMsg = { from: { address: ALLOWED_SENDER, name: 'Refael' }, text: '', html: [`<div dir="auto">[[muse-cal v1]]<br>\n${esc}</div>`] };
+  assert.ok(messageText(htmlMsg).includes('[[muse-cal v1]]'));
+  assert.equal(senderAddress({ from: { address: 'Refael <' + ALLOWED_SENDER + '>' } }), ALLOWED_SENDER);
+  const ran = [];
+  assert.equal(await processMessage(htmlMsg, async (x) => ran.push(x), cfg, { ...dedupe(), now: NOW }), 'ran');
+  assert.deepEqual(ran, [{ id: 'm-6', ops }]);
+});
+
+test('marker-bearing rejection reports via onReject; bare-array list accepted', async () => {
+  const rejects = [];
+  const bad = msg(req('m-7', { sig: '0'.repeat(64) }));
+  assert.equal(await processMessage(bad, async () => {}, cfg, { ...dedupe(), now: NOW, onReject: (r) => rejects.push(r) }), 'bad-sig');
+  assert.equal(rejects.length, 1);
+  assert.equal(rejects[0].status, 'bad-sig');
+  assert.equal(rejects[0].id, 'm-7');
+  const full = msg(req('m-8'));
+  const fetchImpl = async (url, opts = {}) => ({
+    ok: true, status: opts.method === 'DELETE' ? 204 : 200,
+    json: async () => url.endsWith('/token') ? { token: 'tok' } : url.includes('/messages?') ? [{ id: 'msg2' }] : full,
+  });
+  const ran = [];
+  assert.deepEqual(await pollMailOnce(async (r) => ran.push(r), { cfg, fetchImpl, ...dedupe(), now: NOW }), ['ran']);
 });

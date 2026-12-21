@@ -358,7 +358,7 @@ async function transcribe(buf) {
   writeFileSync(path, buf);
   const w = transcriber();
   try { await w.ready; } catch (e) { try { w.p.kill(); } catch {} whisper = null; rmSync(path, { force: true }); throw e; }
-  return new Promise((ok) => { const t = setTimeout(() => ok(''), 180_000); waiting.set(path, (j) => { clearTimeout(t); ok(j.text || ''); }); w.p.stdin.write(path + '\n'); });
+  return new Promise((ok) => { const t = setTimeout(() => ok(''), 180_000); waiting.set(path, (j) => { clearTimeout(t); if (j.error) whisperErr = String(j.error).slice(0, 300); rmSync(path, { force: true }); ok(j.text || ''); }); w.p.stdin.write(path + '\n'); });
 }
 function saveRec(key, rec) { put([{ k: key, v: JSON.stringify(rec) }]).catch((e) => console.log('[save] ' + e.message)); }
 async function media(m, rec, key, body) {
@@ -718,7 +718,7 @@ function connect() {
     if (u.connection === 'open') {
       everOpen = true; isOpen = true; lastBeat = Date.now(); probeFails = 0; wdAttempt = 0;
       console.log('Connected');
-      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf) }); if (MUSE_ON) { startMuseWeb((req) => handleOps(req, 'muse-web')); startMuseMail((req) => handleOps(req, 'muse-mail'), (r) => postDone(`request muse-mail${r.id ? ' (' + r.id + ')' : ''}: rejected ${r.status}, from ${r.from || '?'}, text ${r.textLen} chars, html ${r.htmlLen} chars, nothing changed`)); } } // once per start: hello tells Claude the server is up; startCal + startMuseWeb (public-page route, OFF until MUSE_CAL_URL+MUSE_CAL_SECRET vault secrets are set)
+      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr }); if (MUSE_ON) { startMuseWeb((req) => handleOps(req, 'muse-web')); startMuseMail((req) => handleOps(req, 'muse-mail'), (r) => postDone(`request muse-mail${r.id ? ' (' + r.id + ')' : ''}: rejected ${r.status}, from ${r.from || '?'}, text ${r.textLen} chars, html ${r.htmlLen} chars, nothing changed`)); } } // once per start: hello tells Claude the server is up; startCal + startMuseWeb (public-page route, OFF until MUSE_CAL_URL+MUSE_CAL_SECRET vault secrets are set)
       try {
         const all = await sock.groupFetchAllParticipating();
         for (const [jid, g] of Object.entries(all)) {

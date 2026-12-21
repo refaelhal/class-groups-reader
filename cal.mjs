@@ -343,7 +343,7 @@ async function run(o) {
     const { chat, id } = msgRef(o.msg);
     const f = await hooks.getFile(chat, id, o);
     const text = await Promise.race([hooks.transcribe(f.buf), new Promise((_, no) => setTimeout(() => no(new Error('transcription took over 5 min')), 300_000))]);
-    if (!text) throw new Error('the voice note could not be transcribed');
+    if (!text) throw new Error('the voice note could not be transcribed' + (hooks.transcribeError && hooks.transcribeError() ? ': ' + hooks.transcribeError() : ' (no words heard)'));
     return { name: f.name || '', mime: f.mime || '', bytes: f.buf.length, source: f.source || '', transcript: text };
   }
   if (o.op === 'add') {

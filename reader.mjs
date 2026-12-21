@@ -606,8 +606,11 @@ const RELINK_FILE = (process.env.DB_FILE || '/home/wa/app.sqlite').replace(/[^/]
 const RELINK_WINDOW_MS = 20 * 60_000;
 function readRelink() { try { const v = JSON.parse(readFileSync(RELINK_FILE, 'utf8')); return v && v.phone ? v : null; } catch { return null; } }
 function myNumber() { return String(state?.creds?.me?.id || '').split(':')[0].split('@')[0].replace(/\D/g, ''); }
+const PHONE_FILE = RELINK_FILE.replace(/relink\.json$/, 'relink-phone.json');
+function knownPhone() { try { return JSON.parse(readFileSync(PHONE_FILE, 'utf8')).phone || ''; } catch { return ''; } }
 function startRelink(phone) {
   if (!phone) return false;
+  try { writeFileSync(PHONE_FILE, JSON.stringify({ phone }), { mode: 0o600 }); } catch {}
   try { writeFileSync(RELINK_FILE, JSON.stringify({ phone, at: Date.now() }), { mode: 0o600 }); return true; } catch (e) { console.log('[relink] ' + e.message); return false; }
 }
 
@@ -617,13 +620,16 @@ function startRelink(phone) {
 // request list stay, so a new link neither loses files nor replays old messages or old requests.
 const SESSION_RE = /^(creds\.json$|(pre-key|session|sender-key|sender-key-memory|app-state-sync-key|app-state-sync-version|lid-mapping|device-list|tctoken|identity-key)-)/;
 function wipeSession() { try { for (const f of readdirSync(DIR)) if (SESSION_RE.test(f)) rmSync(DIR + '/' + f, { force: true }); } catch {} }
-function relinkNow() {
-  const n = myNumber() || readRelink()?.phone;
+function relinkNow(o = {}) {
+  let mine = ''; try { mine = myNumber(); } catch {}
+  const n = String(o.phone || '').replace(/\D/g, '') || mine || readRelink()?.phone || knownPhone() || String(process.env.PHONE || '').replace(/\D/g, '');
   if (!startRelink(n)) throw new Error('his number is not known on the server');
   // A dead socket never hears that it was logged out: reconnect, so WhatsApp answers 'logged out' and the window opens.
-  setTimeout(() => forceReconnect('relink asked'), 2000).unref?.();
+  try { if (curSock) setTimeout(() => forceReconnect('relink asked'), 2000).unref?.(); } catch {} // not linked yet: curSock does not exist
   return { started: true, windowMinutes: RELINK_WINDOW_MS / 60_000, note: 'the code is posted once WhatsApp logs this device out, or at the next start if it is not linked' };
 }
+
+process.on('unhandledRejection', (e) => console.log('[unhandled] ' + (e?.message || e)));
 
 // ---------- main ----------
 let localOk = false;
@@ -637,6 +643,13 @@ const relinkReq = SERVER && MODE === 'run' && !had ? readRelink() : null;
 const PAIRING = !!(relinkReq && Date.now() - relinkReq.at < RELINK_WINDOW_MS);
 if (MODE === 'run' && !had && !PAIRING) {
   if (relinkReq) { console.log('[relink] pairing window ended'); await postDone('<!-- school-wa v1 relink -->\nThe 20-minute pairing window ended without a link. Nothing reaches the server until it is linked again (send a `relink` op to start a new window).').catch(() => {}); rmSync(RELINK_FILE, { force: true }); }
+  // 21 Dec: while not linked, stay up and keep reading PR #293, so Claude can open a new pairing window with the
+  // `relink` op (it writes the window and restarts into pairing), and `status` says the server is waiting.
+  if (SERVER) {
+    console.log('[relink] not linked: waiting for a relink op');
+    startCal({ relink: (o) => { const r = relinkNow(o); setTimeout(() => process.exit(0), 3000); return { ...r, note: 'restarting into pairing; codes follow on PR #293' }; }, status: async () => ({ linked: false, waitingForRelink: true, now: Date.now() }) });
+    await new Promise(() => {});
+  }
   console.log('Not linked yet. Run with MODE=pair first.'); process.exit(0);
 }
 if (PAIRING) { mkdirSync(DIR, { recursive: true }); wipeSession(); }
@@ -780,15 +793,24 @@ function connect() {
   sock.ev.on('connection.update', async (u) => {
     if ((MODE === 'pair' || PAIRING) && u.qr && !state.creds.registered && Date.now() - codeAsked > 150_000 && (!PAIRING || Date.now() - relinkReq.at < RELINK_WINDOW_MS)) {
       codeAsked = Date.now();
-      const code = await sock.requestPairingCode(String((PAIRING ? relinkReq.phone : process.env.PHONE) || '').replace(/\D/g, ''));
-      await postCode(code.match(/.{1,4}/g).join('-'));
+      // 21 Dec: the first re-link window posted no code at all. Never let a failed ask crash the reader silently:
+      // say why on PR #293 (error text only) and let the next QR refresh (or the next start) ask again.
+      try {
+        await new Promise((ok) => setTimeout(ok, 3000)); // give the fresh socket a moment before asking
+        const code = await sock.requestPairingCode(String((PAIRING ? relinkReq.phone : process.env.PHONE) || '').replace(/\D/g, ''));
+        await postCode(code.match(/.{1,4}/g).join('-'));
+      } catch (e) {
+        codeAsked = 0;
+        console.log('[relink] pairing code ask failed: ' + e.message);
+        if (SERVER) postDone('<!-- school-wa v1 relink -->\nAsking WhatsApp for a pairing code failed: ' + String(e.message || e).slice(0, 200) + '. Trying again at the next refresh.').catch(() => {});
+      }
     }
     if (u.connection === 'open') {
       diag.opens++; diag.lastOpenAt = Date.now();
       if (PAIRING && state.creds.registered && readRelink()) { rmSync(RELINK_FILE, { force: true }); postDone('<!-- school-wa v1 relink -->\nLinked again: the server is a new linked device on his phone and messages can arrive live.').catch(() => {}); }
       everOpen = true; isOpen = true; lastBeat = Date.now(); probeFails = 0; wdAttempt = 0;
       console.log('Connected');
-      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr, relink: () => relinkNow(), status: async () => {
+      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr, relink: (o) => relinkNow(o), status: async () => {
         // 21 Dec: is this linked device still on his account's device list? (numbers only: device slots, never the phone number)
         let devices = null, thisDevice = null, devicesError = '';
         try {

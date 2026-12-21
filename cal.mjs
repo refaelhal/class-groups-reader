@@ -3,7 +3,7 @@
 // pull request refaelhal/school-tracker #293 (marker <!-- school-cal v1 --> + a JSON block). This server checks that
 // pull request every 5 s (cheap: GitHub answers 304 when nothing is new, which doesn't count), makes the change in iCloud with his app
 // password (from the locked vault), and answers with a result comment (<!-- school-cal-done v1 -->), which wakes Claude.
-// Only his two school calendars can be touched. Repeating events are never changed. Values are never logged.
+// Only his school calendars can be touched (21 Dec: a third one, "פעולות - פנימיה / בית ספר", for trips and school events). Repeating events are never changed. Values are never logged.
 import { readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -12,7 +12,11 @@ import { vaultSecrets, vaultAdd } from './vault.mjs';
 const REPO = process.env.WAKE_REPO || 'refaelhal/school-tracker';
 const PR = Number(process.env.WAKE_PR || 293);
 const OWNER = REPO.split('/')[0];
-const ALLOWED = ['School', 'שיעורים בבית ספר'];
+// 21 Dec (his ask in the school-tracker channel): third calendar for school and dorm events (trips, activities).
+const EVENTS_CAL = 'פעולות - פנימיה / בית ספר';
+const ALLOWED = ['School', 'שיעורים בבית ספר', EVENTS_CAL];
+// Names are compared loosely (spaces, dash and slash kinds, Hebrew geresh/gershayim), so a typed name finds the iCloud one.
+const calKey = (s) => String(s || '').normalize('NFC').replace(/[\s\u200e\u200f\-\u2010-\u2015\/\\|]+/g, '').replace(/[״“”"]/g, '"').replace(/[׳’']/g, "'").toLowerCase();
 const STATE = (process.env.WA_DIR || '/tmp') + '/cal-seen.json';
 const IN = '<!-- school-cal v1 -->';
 const OUT = '<!-- school-cal-done v1 -->';
@@ -89,8 +93,9 @@ async function calendars() {
   return cals;
 }
 async function calUrl(name) {
-  if (!ALLOWED.includes(name)) throw new Error(`calendar "${name}" is not one of the school calendars`);
-  const u = (await calendars())[name];
+  if (!ALLOWED.some((a) => calKey(a) === calKey(name))) throw new Error(`calendar "${name}" is not one of the school calendars (${ALLOWED.join(' | ')})`);
+  const all = await calendars();
+  const u = all[name] || Object.entries(all).find(([k]) => calKey(k) === calKey(name))?.[1];
   if (!u) { cals = null; throw new Error(`calendar "${name}" not found in iCloud`); }
   return u;
 }

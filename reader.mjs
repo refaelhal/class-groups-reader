@@ -166,7 +166,7 @@ function setSchool(v) {
   return true;
 }
 if (SERVER) try { const v = JSON.parse(readFileSync(SCHOOL_FILE, 'utf8')); skip = new Set(v.skip || []); keep = new Set(v.keep || []); } catch {}
-const MEDIA_TYPES = new Set(['image', 'audio', 'document', 'video']);
+const MEDIA_TYPES = new Set(['image', 'audio', 'document', 'video', 'sticker']); // 21 Dec: a sticker can carry text, so Claude sees it as a picture
 const TYPES = { conversation: 'text', extendedTextMessage: 'text', imageMessage: 'image', videoMessage: 'video', documentMessage: 'document', documentWithCaptionMessage: 'document', audioMessage: 'audio', stickerMessage: 'sticker', pollCreationMessage: 'poll', pollCreationMessageV2: 'poll', pollCreationMessageV3: 'poll', locationMessage: 'location', contactMessage: 'contact' };
 // HIS OWN POLL VOTES (his 14 Dec 15:02 "next time detect it yourself"): a vote is encrypted with the poll's secret, so
 // every poll's secret + options are kept on disk (14 days) and his own vote is decrypted into a normal 'vote' message
@@ -253,7 +253,10 @@ function take(m, live = false) {
   const kind = Object.keys(msg).find((k) => TYPES[k]);
   if (!kind) return;
   const body = msg[kind] ?? {};
-  const text = typeof body === 'string' ? body : body.text || body.caption || body.name || '';
+  let text = typeof body === 'string' ? body : body.text || body.caption || body.name || '';
+  // 21 Dec (his "every kind of thing"): a contact card and a location carry their details as text, so Claude can read them.
+  if (kind === 'contactMessage') text = ['contact: ' + (body.displayName || ''), ...(String(body.vcard || '').match(/TEL[^:]*:[^\r\n]+/g) || []).map((l) => 'phone: ' + l.split(':').pop())].join('\n');
+  if (kind === 'locationMessage') text = ['location: ' + [body.name, body.address].filter(Boolean).join(', '), body.degreesLatitude != null ? `${body.degreesLatitude},${body.degreesLongitude}` : ''].filter(Boolean).join('\n');
   const ctx = body.contextInfo;
   const quoted = ctx?.quotedMessage ? (ctx.quotedMessage.conversation || ctx.quotedMessage.extendedTextMessage?.text || ctx.quotedMessage.imageMessage?.caption || '') : '';
   const rec = {
@@ -264,7 +267,10 @@ function take(m, live = false) {
   const key = `msg:${chat}:${rec.id}`;
   const secret = m.message?.messageContextInfo?.messageSecret || msg.messageContextInfo?.messageSecret;
   if (rec.poll && secret && !polls[m.key.id]) savePoll(m.key.id, { chat, ts: rec.ts, title: text, options: rec.poll, secret: Buffer.from(secret).toString('base64'), creators: [author, authorAlt].filter(Boolean) });
-  if (!live) return; // 17 Dec: history is not copied any more; only new messages matter
+  // 21 Dec (his "always catch old and new messages; if something is lost, find it"): every school message is saved again,
+  // live or from history, so the msgs op can read back any day and a missed one can be found and judged later.
+  if (SERVER && keep.has(chat)) saveRec(key, rec);
+  if (!live) return; // history messages are saved (above) but only forwarded when wasMissed() says so
   const fwdKey = chat + ':' + rec.id;
   if (forwardedIds.has(fwdKey)) return;
   forwardedIds.add(fwdKey);
@@ -344,6 +350,7 @@ async function transcribe(buf) {
   await w.ready;
   return new Promise((ok) => { const t = setTimeout(() => ok(''), 180_000); waiting.set(path, (j) => { clearTimeout(t); ok(j.text || ''); }); w.p.stdin.write(path + '\n'); });
 }
+function saveRec(key, rec) { put([{ k: key, v: JSON.stringify(rec) }]).catch((e) => console.log('[save] ' + e.message)); }
 async function media(m, rec, key, body) {
   // reuploadRequest: when the file's link on WhatsApp's servers expired (old messages), his phone uploads it again.
   // Baileys 7.0.0 checks error.status, but its own 'Failed to fetch stream' error carries output.statusCode, so its
@@ -364,8 +371,9 @@ async function media(m, rec, key, body) {
   // was sent. The photo (or 4 frames of a video) goes to the private photo-store issue first (show.mjs), so the
   // message's wake comment, sent after this, already lists where it is. A video's sound is transcribed like a voice note.
   const fresh = SERVER && MODE === 'run' && !rec.fromMe && keep.has(rec.chat);
-  if (fresh && (rec.type === 'image' || rec.type === 'video' || (rec.type === 'document' && /^image\//.test(body.mimetype || '')))) await showMedia(rec, 'media:' + key.slice(4), buf, body.mimetype || '');
+  if (fresh && (rec.type === 'image' || rec.type === 'sticker' || rec.type === 'video' || (rec.type === 'document' && /^image\//.test(body.mimetype || '')))) await showMedia(rec, 'media:' + key.slice(4), buf, body.mimetype || '');
   if (fresh && rec.type === 'video' && buf.length <= 25_000_000) rec.transcript = (await transcribe(buf).catch(() => '')) || undefined;
+  if (SERVER && keep.has(rec.chat)) saveRec(key, { ...rec, followUp: undefined, shown: undefined }); // transcript / file text saved with the message
   return rec;
 }
 
@@ -383,7 +391,7 @@ async function download(m) {
 // New school files are kept in WA_DIR/files for a year (at most 15 GB of the server's 47 GB, oldest first out), so a file
 // sent in December is still there for a test in June. Older files come from the old database (media:<chat>:<id>, saved
 // before 17 Dec), and a file neither has is downloaded again from the saved message, or asked from his phone again.
-const FILES = DIR + '/files', FILE_DAYS = 365, FILE_CAP = 15_000_000_000, SAVE_TYPES = ['document', 'image', 'video'];
+const FILES = DIR + '/files', FILE_DAYS = 365, FILE_CAP = 15_000_000_000, SAVE_TYPES = ['document', 'image', 'video', 'audio']; // 21 Dec: voice notes too, so a lost transcript can be made again (transcribe op)
 const fileId = (chat, id) => createHash('sha256').update(chat + ':' + id).digest('hex').slice(0, 32);
 function pruneFiles() {
   let all = [];
@@ -700,7 +708,7 @@ function connect() {
     if (u.connection === 'open') {
       everOpen = true; isOpen = true; lastBeat = Date.now(); probeFails = 0; wdAttempt = 0;
       console.log('Connected');
-      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats }); if (MUSE_ON) { startMuseWeb((req) => handleOps(req, 'muse-web')); startMuseMail((req) => handleOps(req, 'muse-mail'), (r) => postDone(`request muse-mail${r.id ? ' (' + r.id + ')' : ''}: rejected ${r.status}, from ${r.from || '?'}, text ${r.textLen} chars, html ${r.htmlLen} chars, nothing changed`)); } } // once per start: hello tells Claude the server is up; startCal + startMuseWeb (public-page route, OFF until MUSE_CAL_URL+MUSE_CAL_SECRET vault secrets are set)
+      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf) }); if (MUSE_ON) { startMuseWeb((req) => handleOps(req, 'muse-web')); startMuseMail((req) => handleOps(req, 'muse-mail'), (r) => postDone(`request muse-mail${r.id ? ' (' + r.id + ')' : ''}: rejected ${r.status}, from ${r.from || '?'}, text ${r.textLen} chars, html ${r.htmlLen} chars, nothing changed`)); } } // once per start: hello tells Claude the server is up; startCal + startMuseWeb (public-page route, OFF until MUSE_CAL_URL+MUSE_CAL_SECRET vault secrets are set)
       try {
         const all = await sock.groupFetchAllParticipating();
         for (const [jid, g] of Object.entries(all)) {

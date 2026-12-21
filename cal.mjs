@@ -338,6 +338,14 @@ async function run(o) {
     return { name: f.name, mime: f.mime, bytes: f.buf.length, source: f.source, text: (await fileText(f.buf, f.name)).slice(o.offset || 0, (o.offset || 0) + (o.budget || 40000)) };
   }
   if (o.op === 'filebin') return fileBin(o);
+  if (o.op === 'transcribe') { // 21 Dec (his "voice notes"): the transcript of one school voice note or video, made again on demand (read-only)
+    if (!hooks.transcribe) throw new Error('transcription is not available');
+    const { chat, id } = msgRef(o.msg);
+    const f = await hooks.getFile(chat, id, o);
+    const text = await hooks.transcribe(f.buf);
+    if (!text) throw new Error('the voice note could not be transcribed');
+    return { name: f.name || '', mime: f.mime || '', bytes: f.buf.length, source: f.source || '', transcript: text };
+  }
   if (o.op === 'add') {
     if (!o.title || !o.start) throw new Error('add needs title and start');
     const uid = 'school-wa-' + randomUUID();

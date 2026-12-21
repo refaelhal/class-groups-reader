@@ -733,7 +733,17 @@ function connect() {
       diag.opens++; diag.lastOpenAt = Date.now();
       everOpen = true; isOpen = true; lastBeat = Date.now(); probeFails = 0; wdAttempt = 0;
       console.log('Connected');
-      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr, status: () => ({ ...diag, isOpen, lastBeat, probeFails, now: Date.now(), keepChats: keep.size, me: !!state.creds?.me }) }); if (MUSE_ON) { startMuseWeb((req) => handleOps(req, 'muse-web')); startMuseMail((req) => handleOps(req, 'muse-mail'), (r) => postDone(`request muse-mail${r.id ? ' (' + r.id + ')' : ''}: rejected ${r.status}, from ${r.from || '?'}, text ${r.textLen} chars, html ${r.htmlLen} chars, nothing changed`)); } } // once per start: hello tells Claude the server is up; startCal + startMuseWeb (public-page route, OFF until MUSE_CAL_URL+MUSE_CAL_SECRET vault secrets are set)
+      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr, status: async () => {
+        // 21 Dec: is this linked device still on his account's device list? (numbers only: device slots, never the phone number)
+        let devices = null, thisDevice = null, devicesError = '';
+        try {
+          const me = state.creds?.me?.id || '';
+          thisDevice = Number((me.split(':')[1] || '').split('@')[0]) || 0;
+          const list = await Promise.race([curSock.getUSyncDevices([jidNormalizedUser(me)], false, false), new Promise((_, no) => setTimeout(() => no(new Error('device list timeout')), 15_000))]);
+          devices = (list || []).map((d) => Number(d.device) || 0);
+        } catch (e) { devicesError = String(e.message || e).slice(0, 80); }
+        return { ...diag, isOpen, lastBeat, probeFails, now: Date.now(), keepChats: keep.size, me: !!state.creds?.me, thisDevice, devices, onList: Array.isArray(devices) ? devices.includes(thisDevice) : null, devicesError };
+      } }); if (MUSE_ON) { startMuseWeb((req) => handleOps(req, 'muse-web')); startMuseMail((req) => handleOps(req, 'muse-mail'), (r) => postDone(`request muse-mail${r.id ? ' (' + r.id + ')' : ''}: rejected ${r.status}, from ${r.from || '?'}, text ${r.textLen} chars, html ${r.htmlLen} chars, nothing changed`)); } } // once per start: hello tells Claude the server is up; startCal + startMuseWeb (public-page route, OFF until MUSE_CAL_URL+MUSE_CAL_SECRET vault secrets are set)
       try {
         const all = await sock.groupFetchAllParticipating();
         for (const [jid, g] of Object.entries(all)) {

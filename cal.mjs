@@ -334,7 +334,7 @@ async function run(o) {
   if (o.op === 'msgs') return readMsgs(o);
   if (o.op === 'status') { // 21 Dec: counts only (never names or text): is WhatsApp delivering live, and why a school message is dropped
     if (!hooks.status) throw new Error('status is not available');
-    const st = hooks.status(); const ago = (t) => (t ? Math.round((st.now - t) / 1000) + 's ago' : 'never');
+    const st = await hooks.status(); const ago = (t) => (t ? Math.round((st.now - t) / 1000) + 's ago' : 'never');
     return { status: { ...st, lastUpsert: ago(st.lastUpsertAt), lastSchool: ago(st.lastSchoolAt), lastSchoolLive: ago(st.lastSchoolLiveAt), lastHistory: ago(st.lastHistoryAt), lastOpen: ago(st.lastOpenAt), lastClose: ago(st.lastCloseAt), lastBeatAgo: ago(st.lastBeat), up: ago(st.startedAt) } };
   }
   if (o.op === 'file') { // the full text of one school file (read-only)

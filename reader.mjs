@@ -200,7 +200,7 @@ function myVote(m, upd) {
 const forwardedIds = new Set(); // chat:id already sent to Claude this run (catch-up dedupe)
 // 21 Dec (his "a message just came in the לשון group" but nothing arrived): counts only, read back with the
 // `status` op, so Claude can see whether WhatsApp delivers anything live and why a school message is dropped.
-const diag = { startedAt: Date.now(), upserts: 0, upsertMsgs: 0, byType: {}, schoolMsgs: 0, schoolLive: 0, schoolNoBody: 0, stubErrors: {}, lastUpsertAt: 0, lastSchoolAt: 0, lastSchoolLiveAt: 0, historyBatches: 0, historyMsgs: 0, lastHistoryAt: 0, opens: 0, closes: {}, lastOpenAt: 0, lastCloseAt: 0 };
+const diag = { startedAt: Date.now(), upserts: 0, upsertMsgs: 0, byType: {}, schoolMsgs: 0, schoolLive: 0, schoolNoBody: 0, stubErrors: {}, lastUpsertAt: 0, lastNotifyAt: 0, deafAlerts: 0, lastSchoolAt: 0, lastSchoolLiveAt: 0, historyBatches: 0, historyMsgs: 0, lastHistoryAt: 0, opens: 0, closes: {}, lastOpenAt: 0, lastCloseAt: 0 };
 function diagSchool(m, live) {
   const chat = m?.key?.remoteJid;
   if (!chat || !keep.has(chat)) return;
@@ -587,7 +587,7 @@ async function flush() {
 }
 // ---------- pairing code -> commit status (only Claude reads it; the code is useless to anyone else) ----------
 async function postCode(code) {
-  if (SERVER) { await put([{ k: 'pairing', v: seal({ code, at: new Date().toISOString() }) }]).catch(() => {}); console.log('Pairing code saved for Claude'); return; }
+  if (SERVER) { await put([{ k: 'pairing', v: seal({ code, at: new Date().toISOString() }) }]).catch(() => {}); await postDone('<!-- school-wa v1 pairing -->\nPairing code (valid about 3 minutes): **' + code + '**\nOn his phone: WhatsApp > Settings > Linked devices > Link a device > Link with phone number instead, then type the code.').catch((e) => console.log('[relink] post: ' + e.message)); console.log('Pairing code posted for Claude'); return; }
   const repo = process.env.GITHUB_REPOSITORY, sha = process.env.GITHUB_SHA, gh = process.env.GITHUB_TOKEN;
   const r = await fetch(`https://api.github.com/repos/${repo}/statuses/${sha}`, {
     method: 'POST', headers: { authorization: `Bearer ${gh}`, accept: 'application/vnd.github+json' },
@@ -596,15 +596,48 @@ async function postCode(code) {
   console.log('Pairing code posted: ' + r.status);
 }
 
+// 21 Dec (his "make sure every message is caught at once, always"): this linked device ("Google Chrome (macOS)" on his
+// phone) went stale on 20 Dec 17:38: still connected, but WhatsApp stopped sending it messages. Re-linking is the fix.
+// RELINK_FILE (outside the session folder, which is wiped) holds his number, taken from this device's own sign-in, and when
+// re-linking began. When WhatsApp logs this device out (he taps it > Log out), or the `relink` op asks, the server starts
+// fresh and posts an 8-letter pairing code to PR #293 (private repo) for 20 minutes; he types it on his phone:
+// Linked devices > Link a device > Link with phone number instead.
+const RELINK_FILE = (process.env.DB_FILE || '/home/wa/app.sqlite').replace(/[^/]+$/, '') + 'relink.json';
+const RELINK_WINDOW_MS = 20 * 60_000;
+function readRelink() { try { const v = JSON.parse(readFileSync(RELINK_FILE, 'utf8')); return v && v.phone ? v : null; } catch { return null; } }
+function myNumber() { return String(state?.creds?.me?.id || '').split(':')[0].split('@')[0].replace(/\D/g, ''); }
+function startRelink(phone) {
+  if (!phone) return false;
+  try { writeFileSync(RELINK_FILE, JSON.stringify({ phone, at: Date.now() }), { mode: 0o600 }); return true; } catch (e) { console.log('[relink] ' + e.message); return false; }
+}
+
+// `relink` op: start a pairing window. It never logs this device out: he does that himself on his phone (tap
+// "Google Chrome (macOS)" > Log out), which closes this socket as logged out and starts the window by itself.
+// Remove only the WhatsApp sign-in files. Saved school files, the forwarded/seen lists and the calendar
+// request list stay, so a new link neither loses files nor replays old messages or old requests.
+const SESSION_RE = /^(creds\.json$|(pre-key|session|sender-key|sender-key-memory|app-state-sync-key|app-state-sync-version|lid-mapping|device-list|tctoken|identity-key)-)/;
+function wipeSession() { try { for (const f of readdirSync(DIR)) if (SESSION_RE.test(f)) rmSync(DIR + '/' + f, { force: true }); } catch {} }
+function relinkNow() {
+  const n = myNumber() || readRelink()?.phone;
+  if (!startRelink(n)) throw new Error('his number is not known on the server');
+  return { started: true, windowMinutes: RELINK_WINDOW_MS / 60_000, note: 'the code is posted once WhatsApp logs this device out, or at the next start if it is not linked' };
+}
+
 // ---------- main ----------
 let localOk = false;
 if (SERVER && MODE === 'run') {
   mkdirSync(DIR, { recursive: true });
   try { const c = JSON.parse(readFileSync(DIR + '/creds.json', 'utf8')); localOk = !!(c && c.registered && c.noiseKey); } catch {}
 }
-const had = MODE === 'pair' ? false : localOk ? true : await loadState();
+const had = MODE === 'pair' ? false : localOk ? true : (SERVER && MODE === 'run' && readRelink()) ? false : await loadState(); // a pending re-link must not restore (or wipe) anything
 if (SERVER && MODE === 'run' && !had && process.env.PHONE) { console.log('No session anywhere: run this server once with MODE=pair.'); }
-if (MODE === 'run' && !had) { console.log('Not linked yet. Run with MODE=pair first.'); process.exit(0); }
+const relinkReq = SERVER && MODE === 'run' && !had ? readRelink() : null;
+const PAIRING = !!(relinkReq && Date.now() - relinkReq.at < RELINK_WINDOW_MS);
+if (MODE === 'run' && !had && !PAIRING) {
+  if (relinkReq) { console.log('[relink] pairing window ended'); await postDone('<!-- school-wa v1 relink -->\nThe 20-minute pairing window ended without a link. Nothing reaches the server until it is linked again (send a `relink` op to start a new window).').catch(() => {}); rmSync(RELINK_FILE, { force: true }); }
+  console.log('Not linked yet. Run with MODE=pair first.'); process.exit(0);
+}
+if (PAIRING) { mkdirSync(DIR, { recursive: true }); wipeSession(); }
 if (MODE === 'pair') { rmSync(DIR, { recursive: true, force: true }); mkdirSync(DIR, { recursive: true }); }
 if (localOk) storedChunks = (await list('state:').catch(() => [])).length; // so the backup save replaces the old chunks
 
@@ -704,6 +737,25 @@ if (SERVER && MODE === 'run') setInterval(async () => {
   } catch (e) { probeFails++; console.log('[watchdog] probe failed (' + probeFails + '): ' + e.message); }
   if (isZombie({ now: Date.now(), lastBeat, isOpen, probeFails })) forceReconnect('zombie socket (silent ' + Math.round((Date.now() - lastBeat) / 60000) + 'm, probeFails ' + probeFails + ')');
 }, PROBE_MS).unref();
+// 21 Dec: the stale-device alarm. On 20 Dec WhatsApp stopped sending this device live messages while the socket stayed
+// open and every probe passed, so nothing noticed for a day. His account gets messages all day, so 3 hours with no
+// live ('notify') message at all, between 08:00 and 22:00 Israel time, means the link is dead: reconnect, and tell
+// Claude on PR #293 (at most every 6 hours) so he can be asked to link the server again.
+const DEAF_MS = 3 * 60 * 60_000;
+let lastDeafAlert = 0, deafFrom = Date.now();
+if (SERVER && MODE === 'run') setInterval(() => {
+  if (!isOpen || !curSock || PAIRING) return;
+  const h = Number(new Date().toLocaleString('en-US', { timeZone: 'Asia/Jerusalem', hour: 'numeric', hour12: false })) % 24;
+  if (h < 8 || h >= 22) return;
+  const since = Math.max(diag.lastNotifyAt, deafFrom);
+  if (Date.now() - since < DEAF_MS) return;
+  if (Date.now() - lastDeafAlert > 6 * 60 * 60_000) {
+    lastDeafAlert = Date.now(); diag.deafAlerts++;
+    postDone('<!-- school-wa v1 alert -->\nNo live WhatsApp message has reached the server for ' + Math.round((Date.now() - since) / 60000) + ' minutes although it is connected. The linked device may be stale: check Linked devices on his phone and re-link if "Google Chrome (macOS)" is not active.').catch(() => {});
+  }
+  deafFrom = Date.now(); // count the next 3 hours from now
+  forceReconnect('no live message for 3 hours');
+}, 10 * 60_000).unref();
 function connect() {
   const gen = (connect.gen = (connect.gen || 0) + 1);
   const sock = curSock = makeWASocket({
@@ -724,16 +776,17 @@ function connect() {
   for (const ev of ['creds.update', 'connection.update', 'messages.upsert', 'messages.update', 'messaging-history.set', 'contacts.update', 'contacts.upsert', 'groups.update', 'labels.edit', 'labels.association', 'presence.update', 'chats.update', 'message-receipt.update']) sock.ev.on(ev, beat);
   sock.ev.on('creds.update', saveCreds);
   sock.ev.on('connection.update', async (u) => {
-    if (MODE === 'pair' && u.qr && !state.creds.registered && Date.now() - codeAsked > 150_000) {
+    if ((MODE === 'pair' || PAIRING) && u.qr && !state.creds.registered && Date.now() - codeAsked > 150_000 && (!PAIRING || Date.now() - relinkReq.at < RELINK_WINDOW_MS)) {
       codeAsked = Date.now();
-      const code = await sock.requestPairingCode(String(process.env.PHONE || '').replace(/\D/g, ''));
+      const code = await sock.requestPairingCode(String((PAIRING ? relinkReq.phone : process.env.PHONE) || '').replace(/\D/g, ''));
       await postCode(code.match(/.{1,4}/g).join('-'));
     }
     if (u.connection === 'open') {
       diag.opens++; diag.lastOpenAt = Date.now();
+      if (PAIRING && state.creds.registered && readRelink()) { rmSync(RELINK_FILE, { force: true }); postDone('<!-- school-wa v1 relink -->\nLinked again: the server is a new linked device on his phone and messages can arrive live.').catch(() => {}); }
       everOpen = true; isOpen = true; lastBeat = Date.now(); probeFails = 0; wdAttempt = 0;
       console.log('Connected');
-      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr, status: async () => {
+      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr, relink: () => relinkNow(), status: async () => {
         // 21 Dec: is this linked device still on his account's device list? (numbers only: device slots, never the phone number)
         let devices = null, thisDevice = null, devicesError = '';
         try {
@@ -809,13 +862,14 @@ function connect() {
   // dropped by the 5-minute fresh rule. A school message newer than the last forwarded
   // one for that chat (within catch-up age) is missed mail, however it arrives.
   const missed = (m) => wasMissed(m);
-  sock.ev.on('messages.upsert', ({ messages, type }) => { diag.upserts++; diag.upsertMsgs += messages.length; diag.byType[type] = (diag.byType[type] || 0) + messages.length; diag.lastUpsertAt = Date.now(); for (const m of messages) diagSchool(m, type === 'notify' || fresh(m)); for (const m of [...messages].sort((a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0))) if (!catchAsked(m)) take(m, type === 'notify' || fresh(m) || missed(m)); });
+  sock.ev.on('messages.upsert', ({ messages, type }) => { diag.upserts++; if (type === 'notify') diag.lastNotifyAt = Date.now(); diag.upsertMsgs += messages.length; diag.byType[type] = (diag.byType[type] || 0) + messages.length; diag.lastUpsertAt = Date.now(); for (const m of messages) diagSchool(m, type === 'notify' || fresh(m)); for (const m of [...messages].sort((a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0))) if (!catchAsked(m)) take(m, type === 'notify' || fresh(m) || missed(m)); });
   return sock;
 }
 let sock = connect();
 
 const deadline = started + (MODE === 'pair' ? 25 * 60_000 : RUN_MS); // pairing stays on longer so the whole history arrives
 while (!stop && Date.now() < deadline) {
+  if (PAIRING && !state.creds.registered && Date.now() - relinkReq.at > RELINK_WINDOW_MS) { console.log('[relink] window over'); stop = true; break; }
   await new Promise((ok) => setTimeout(ok, 20_000));
   await safeFlush().catch((e) => console.log('save messages failed: ' + e.message));
   if (everOpen && Date.now() - lastStateSave > 120_000) { lastStateSave = Date.now(); await saveState().catch((e) => console.log('save session failed: ' + e.message)); }
@@ -825,6 +879,8 @@ await Promise.race([Promise.all([...inMedia]), new Promise((ok) => setTimeout(ok
 await safeFlush().catch((e) => console.log('save messages failed: ' + e.message));
 if (loggedOut) {
   console.log('WhatsApp logged this device out. Pair again.');
+  if (SERVER && MODE === 'run' && !PAIRING) { const n = myNumber() || readRelink()?.phone; if (startRelink(n)) console.log('[relink] logged out: a pairing code will be posted after the restart'); }
+  if (SERVER) wipeSession(); else rmSync(DIR, { recursive: true, force: true });
   await put([], Array.from({ length: storedChunks }, (_, i) => 'state:' + i)).catch(() => {});
   process.exit(1);
 }

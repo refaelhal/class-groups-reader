@@ -676,7 +676,7 @@ if (!hadLabels) {
   for (const f of readdirSync(DIR)) if (f.startsWith('app-state-sync-version')) rmSync(DIR + '/' + f);
 }
 const { state, saveCreds } = await useMultiFileAuthState(DIR);
-if (MODE === 'run' && !state.creds.registered) { console.log('Not linked yet. Run with MODE=pair first.'); process.exit(0); }
+if (MODE === 'run' && !PAIRING && !state.creds.registered) { console.log('Not linked yet. Run with MODE=pair first.'); process.exit(0); } // 21 Dec: a re-link window must go on to ask for a pairing code (this line ended every pairing start before)
 const started = Date.now();
 // Use WhatsApp Web's current version: an old one makes linking fail ("Couldn't link device").
 const { version } = await fetchLatestWaWebVersion({}).catch(() => ({ version: undefined }));

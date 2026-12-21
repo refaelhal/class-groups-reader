@@ -51,11 +51,24 @@ if (SUPERVISOR) {
   rmSync((process.env.DB_FILE || '/home/wa/app.sqlite').replace(/[^/]+$/, '') + 'cloudflared', { force: true });
   let child = null;
   process.once('exit', () => { try { child?.kill(); } catch {} });
+  // 21 Dec: after he logged out the stale device, the reader crashed at every start for an hour and nobody could
+  // see it. Now the supervisor keeps the last lines the reader printed on error and, after 3 quick crashes in a
+  // row, posts them to PR #293 (at most once an hour), so Claude learns of it at once. Errors only, never messages.
+  let quickFails = 0, lastCrashPost = 0, errTail = '';
   const runReader = () => {
     const at = Date.now();
-    child = spawn(process.execPath, [new URL(import.meta.url).pathname], { env: { ...process.env, READER_CHILD: '1' }, stdio: 'inherit' });
+    child = spawn(process.execPath, [new URL(import.meta.url).pathname], { env: { ...process.env, READER_CHILD: '1' }, stdio: ['ignore', 'inherit', 'pipe'] });
+    child.stderr.on('data', (d) => { process.stderr.write(d); errTail = (errTail + d.toString()).split('\n').filter((l) => l && !/ExperimentalWarning|trace-warnings/.test(l)).slice(-8).join('\n').slice(-900); });
     // A quick end (not linked yet, no network) waits 5 min; a normal end restarts at once.
-    child.on('exit', () => setTimeout(runReader, Date.now() - at < 60_000 ? 5 * 60_000 : 15_000));
+    child.on('exit', (code) => {
+      const quick = Date.now() - at < 60_000;
+      quickFails = quick && code ? quickFails + 1 : 0;
+      if (quickFails >= 3 && Date.now() - lastCrashPost > 60 * 60_000) {
+        lastCrashPost = Date.now();
+        import('./cal.mjs').then(({ postDone }) => postDone('<!-- school-wa v1 alert -->\nThe reader crashed ' + quickFails + ' times in a row at start (exit ' + code + '). Nothing reaches the server until this is fixed. Last error lines:\n```\n' + (errTail || '(none)') + '\n```')).catch(() => {});
+      }
+      setTimeout(runReader, quick ? (quickFails >= 3 ? 5 * 60_000 : 60_000) : 15_000);
+    });
   };
   runReader();
   await new Promise(() => {}); // the supervisor never ends; systemd restarts it only on update/crash
@@ -757,10 +770,10 @@ if (SERVER && MODE === 'run') setInterval(async () => {
   if (isZombie({ now: Date.now(), lastBeat, isOpen, probeFails })) forceReconnect('zombie socket (silent ' + Math.round((Date.now() - lastBeat) / 60000) + 'm, probeFails ' + probeFails + ')');
 }, PROBE_MS).unref();
 // 21 Dec: the stale-device alarm. On 20 Dec WhatsApp stopped sending this device live messages while the socket stayed
-// open and every probe passed, so nothing noticed for a day. His account gets messages all day, so 3 hours with no
+// open and every probe passed, so nothing noticed for a day. His account gets messages all day, so 2 hours with no
 // live ('notify') message at all, between 08:00 and 22:00 Israel time, means the link is dead: reconnect, and tell
 // Claude on PR #293 (at most every 6 hours) so he can be asked to link the server again.
-const DEAF_MS = 3 * 60 * 60_000;
+const DEAF_MS = 2 * 60 * 60_000;
 let lastDeafAlert = 0, deafFrom = Date.now();
 if (SERVER && MODE === 'run') setInterval(() => {
   if (!isOpen || !curSock || PAIRING) return;
@@ -770,10 +783,10 @@ if (SERVER && MODE === 'run') setInterval(() => {
   if (Date.now() - since < DEAF_MS) return;
   if (Date.now() - lastDeafAlert > 6 * 60 * 60_000) {
     lastDeafAlert = Date.now(); diag.deafAlerts++;
-    postDone('<!-- school-wa v1 alert -->\nNo live WhatsApp message has reached the server for ' + Math.round((Date.now() - since) / 60000) + ' minutes although it is connected. The linked device may be stale: check Linked devices on his phone and re-link if "Google Chrome (macOS)" is not active.').catch(() => {});
+    postDone('<!-- school-wa v1 alert -->\nNo live WhatsApp message has reached the server for ' + Math.round((Date.now() - since) / 60000) + ' minutes although it is connected. It reconnects now; if this repeats, the linked device may be stale. The linked device may be stale: check Linked devices on his phone and re-link if "Google Chrome (macOS)" is not active.').catch(() => {});
   }
-  deafFrom = Date.now(); // count the next 3 hours from now
-  forceReconnect('no live message for 3 hours');
+  deafFrom = Date.now(); // count the next 2 hours from now
+  forceReconnect('no live message for 2 hours');
 }, 10 * 60_000).unref();
 function connect() {
   const gen = (connect.gen = (connect.gen || 0) + 1);

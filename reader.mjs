@@ -620,6 +620,8 @@ function wipeSession() { try { for (const f of readdirSync(DIR)) if (SESSION_RE.
 function relinkNow() {
   const n = myNumber() || readRelink()?.phone;
   if (!startRelink(n)) throw new Error('his number is not known on the server');
+  // A dead socket never hears that it was logged out: reconnect, so WhatsApp answers 'logged out' and the window opens.
+  setTimeout(() => forceReconnect('relink asked'), 2000).unref?.();
   return { started: true, windowMinutes: RELINK_WINDOW_MS / 60_000, note: 'the code is posted once WhatsApp logs this device out, or at the next start if it is not linked' };
 }
 

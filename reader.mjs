@@ -18,7 +18,7 @@ import { mkdirSync, rmSync, readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, createHash } from 'node:crypto';
 import { wakeAdd, wakeHello, wakeHelloAgain, postDiscover } from './wake.mjs';
-import { isZombie, backoffMs, isCatchUpNew, PROBE_MS, PROBE_TIMEOUT_MS, SWEEP_MS } from './watchdog.mjs';
+import { isZombie, backoffMs, historyDecision, shouldRequestFullSync, buildFullHistorySyncRequest, PROBE_MS, PROBE_TIMEOUT_MS, SWEEP_MS, ANCHOR_FETCH_MIN_INTERVAL_MS, GAP_FILL_MIN_GAP_S } from './watchdog.mjs';
 import { startCal, handleOps, postDone } from './cal.mjs';
 import { maybeMuseCal, museJid, maybeDiscover, extractTextDeep } from './muse-cal.mjs';
 import { startMuseWeb } from './muse-web.mjs';
@@ -266,7 +266,14 @@ function take(m, live = false) {
   if (forwardedIds.has(fwdKey)) return;
   forwardedIds.add(fwdKey);
   if (forwardedIds.size > 5000) forwardedIds.clear();
-  if (keep.has(chat)) noteLast(chat, m, rec.ts);
+  if (keep.has(chat)) {
+    const prevTs = lastKey[chat]?.ts || 0;
+    noteLast(chat, m, rec.ts);
+    noteSeen(chat, m.key.id);
+    // A live message long after the previous one in this chat may hide missed messages before it:
+    // ask his phone for the 50 messages before this real one; wasMissed() forwards only the unseen.
+    if (prevTs && rec.ts - prevTs > GAP_FILL_MIN_GAP_S) gapFill(chat, m.key, rec.ts);
+  }
   // 17 Dec (his "Make all six"): the alert goes out at once; a photo, video, voice note or file follows with its details
   // (picture saved for Claude, transcript, file text) as a second note once they are ready.
   wake(rec);
@@ -443,6 +450,36 @@ function noteLast(chat, m, ts) {
   lastKey[chat] = { id: m.key.id, fromMe: !!m.key.fromMe, participant: m.key.participant || undefined, ts };
   if (SERVER) try { writeFileSync(LAST_FILE, JSON.stringify(lastKey), { mode: 0o600 }); } catch {}
 }
+// 21 Dec fix2: ids of school messages already forwarded, kept on disk (last 1000 per chat), so a
+// history batch can prove a message was missed (arrived after recording began, never forwarded)
+// instead of guessing from timestamps alone. `since` = when recording began; older messages keep
+// the old watermark rule, so this never replays history from before it was deployed.
+const SEEN_FILE = DIR + '/seen-ids.json';
+let seen = { since: Math.floor(Date.now() / 1000), chats: {} };
+try { const v = JSON.parse(readFileSync(SEEN_FILE, 'utf8')); if (v && v.since && v.chats) seen = v; } catch {}
+const seenSets = new Map(Object.entries(seen.chats).map(([c, ids]) => [c, new Set(ids)]));
+let seenDirty = false;
+function noteSeen(chat, id) {
+  if (!chat || !id) return;
+  let set = seenSets.get(chat);
+  if (!set) { set = new Set(); seenSets.set(chat, set); }
+  if (set.has(id)) return;
+  set.add(id);
+  if (set.size > 1000) for (const old of [...set].slice(0, set.size - 1000)) set.delete(old);
+  seenDirty = true;
+}
+function saveSeen() {
+  if (!seenDirty || !SERVER) return;
+  seenDirty = false;
+  try { writeFileSync(SEEN_FILE, JSON.stringify({ since: seen.since, chats: Object.fromEntries([...seenSets].map(([c, set]) => [c, [...set]])) }), { mode: 0o600 }); } catch {}
+}
+if (SERVER) setInterval(saveSeen, 30_000).unref?.();
+// Was this history/backlog message missed? (see historyDecision in watchdog.mjs)
+function wasMissed(m) {
+  const chat = m.key?.remoteJid;
+  if (!chat || !keep.has(chat)) return false;
+  return historyDecision({ id: m.key.id, ts: m.messageTimestamp, lastTs: lastKey[chat]?.ts || 0, lastId: lastKey[chat]?.id || '', seenIds: seenSets.get(chat) || null, seenSince: seen.since, now: Date.now() });
+}
 const asked = new Map(), askedLate = new Map(); // id -> waiter; ids asked in the last 10 min (a late answer is not a new message)
 function catchAsked(m) {
   const id = m?.key?.id;
@@ -560,22 +597,57 @@ console.log('WhatsApp Web version: ' + (version ? version.join('.') : 'default')
 let stop = false, loggedOut = false, everOpen = false, codeAsked = 0;
 let isOpen = false, lastBeat = Date.now();
 let curSock = null;
-let probeFails = 0, wdAttempt = 0, wdTripped = false, reconnectTimer = null, catchUpUntil = 0;
+let probeFails = 0, wdAttempt = 0, wdTripped = false, reconnectTimer = null;
 const beat = () => { lastBeat = Date.now(); };
-// Ask his phone for recent history of each school chat; the history handler forwards
-// only what is newer than the last forwarded message (see messaging-history.set).
-function catchUp(sock) {
-  // 21 Dec: catch-up only on reconnect missed a whole morning (socket looked open,
-  // probes passed, nothing delivered). Sweep periodically too; dedupe is by
-  // lastKey[chat].ts + forwardedIds, so re-asking is harmless.
-  catchUpUntil = Date.now() + 10 * 60_000;
+// 21 Dec fix2: the first catch-up sweep asked fetchMessageHistory with a MADE-UP anchor id and
+// "now" as its time. fetchMessageHistory loads messages OLDER than a real anchor message
+// (oldestMsgKey/oldestMsgTimestamp); his phone ignores an anchor that does not exist, so five
+// sweeps after the 12:32 restart brought back nothing. Two real routes replace it:
+//  (a) full-history-on-demand: ask his phone to re-send recent history, newest messages included
+//      (the only route that can recover a missed message that is still newest in its chat);
+//  (b) per-chat fetchMessageHistory anchored on the newest REAL message we forwarded, which
+//      gap-fills missed messages older than it. wasMissed() decides what actually forwards.
+// Counts only are logged (never chat names, ids or content): the repo logs are public, and the
+// counts are what proves whether his phone answered at all.
+const FULL_SYNC_FILE = DIR + '/full-sync.json';
+let lastFullSyncAt = 0;
+try { lastFullSyncAt = Number(JSON.parse(readFileSync(FULL_SYNC_FILE, 'utf8')).at) || 0; } catch {}
+function requestFullHistory(sock) {
+  if (!shouldRequestFullSync({ now: Date.now(), lastAt: lastFullSyncAt })) return;
+  if (typeof sock.sendPeerDataOperationMessage !== 'function') { console.log('[catch-up] full history sync not available in this Baileys'); return; }
+  lastFullSyncAt = Date.now();
+  if (SERVER) try { writeFileSync(FULL_SYNC_FILE, JSON.stringify({ at: lastFullSyncAt }), { mode: 0o600 }); } catch {}
+  sock.sendPeerDataOperationMessage(buildFullHistorySyncRequest(randomBytes(16).toString('hex')))
+    .then(() => console.log('[catch-up] full history sync requested'))
+    .catch((e) => console.log('[catch-up] full history sync ask: ' + e.message));
+}
+const anchorAskedAt = new Map(); // chat -> last real-anchor history ask (throttle)
+function anchorFetch(sock, chat, force = false) {
+  const a = lastKey[chat];
+  if (!a || !a.id) return; // no real anchor known for this chat: only the full sync can help it
+  if (!force && Date.now() - (anchorAskedAt.get(chat) || 0) < ANCHOR_FETCH_MIN_INTERVAL_MS) return;
+  anchorAskedAt.set(chat, Date.now());
+  sock.fetchMessageHistory(50, { remoteJid: chat, id: a.id, fromMe: !!a.fromMe, ...(a.participant ? { participant: a.participant } : {}) }, Number(a.ts) * 1000)
+    .catch((e) => console.log('[catch-up] anchor ask: ' + e.message));
+}
+// A live message arrived after a silence in its chat: fetch the messages before it (real anchor).
+const gapAskedAt = new Map();
+function gapFill(chat, key, ts) {
+  if (!isOpen || !curSock || !key?.id) return;
+  if (Date.now() - (gapAskedAt.get(chat) || 0) < 10 * 60_000) return;
+  gapAskedAt.set(chat, Date.now());
+  const sock = curSock;
+  setTimeout(() => {
+    if (!isOpen || curSock !== sock) return;
+    sock.fetchMessageHistory(50, { remoteJid: chat, id: key.id, fromMe: !!key.fromMe, ...(key.participant ? { participant: key.participant } : {}) }, Number(ts) * 1000)
+      .catch((e) => console.log('[catch-up] gap ask: ' + e.message));
+  }, 5000).unref?.();
+}
+function catchUp(sock, force = false) {
+  requestFullHistory(sock);
   let i = 0;
   for (const chat of keep) {
-    const ask = () => {
-      if (!isOpen || curSock !== sock) return;
-      const a = { id: '3EB0' + randomBytes(9).toString('hex').toUpperCase(), fromMe: true, ts: Math.floor(Date.now() / 1000) };
-      sock.fetchMessageHistory(50, { remoteJid: chat, id: a.id, fromMe: true }, a.ts * 1000).catch((e) => console.log('[watchdog] catch-up ask: ' + e.message));
-    };
+    const ask = () => { if (isOpen && curSock === sock) anchorFetch(sock, chat, force); };
     setTimeout(ask, (i++) * 1500).unref?.();
   }
 }
@@ -625,7 +697,7 @@ function connect() {
     if (u.connection === 'open') {
       everOpen = true; isOpen = true; lastBeat = Date.now(); probeFails = 0; wdAttempt = 0;
       console.log('Connected');
-      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock); startCal({ getFile: fileFor, rows: list, school: schoolChats }); startMuseWeb((req) => handleOps(req, 'muse-web')); startMuseMail((req) => handleOps(req, 'muse-mail'), (r) => postDone(`request muse-mail${r.id ? ' (' + r.id + ')' : ''}: rejected ${r.status}, from ${r.from || '?'}, text ${r.textLen} chars, html ${r.htmlLen} chars, nothing changed`)); } // once per start: hello tells Claude the server is up; startCal + startMuseWeb (public-page route, OFF until MUSE_CAL_URL+MUSE_CAL_SECRET vault secrets are set)
+      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats }); startMuseWeb((req) => handleOps(req, 'muse-web')); startMuseMail((req) => handleOps(req, 'muse-mail'), (r) => postDone(`request muse-mail${r.id ? ' (' + r.id + ')' : ''}: rejected ${r.status}, from ${r.from || '?'}, text ${r.textLen} chars, html ${r.htmlLen} chars, nothing changed`)); } // once per start: hello tells Claude the server is up; startCal + startMuseWeb (public-page route, OFF until MUSE_CAL_URL+MUSE_CAL_SECRET vault secrets are set)
       try {
         const all = await sock.groupFetchAllParticipating();
         for (const [jid, g] of Object.entries(all)) {
@@ -669,14 +741,17 @@ function connect() {
     for (const c of chats || []) if (c.id && c.name && !groups[c.id]?.name) { groups[c.id] = { ...groups[c.id], name: c.name, kind: isJidGroup(c.id) ? 'group' : 'dm' }; groupsDirty = true; }
     // Oldest first: forwarding the newest first would advance lastKey past older
     // missed messages and they would then look already-forwarded and be dropped.
+    // 21 Dec fix2: no 10-minute catch-up window any more (a slow answer from his phone was
+    // dropped by it); wasMissed() alone decides, whenever the batch arrives.
+    let forwarded = 0;
     for (const m of [...(messages || [])].sort((a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0))) {
       if (catchAsked(m)) continue;
-      // Catch-up after a (watchdog) reconnect: a school message newer than the last one
-      // forwarded for that chat was missed while the socket was a zombie/down — send it now.
-      const chat = m.key?.remoteJid;
-      const missed = SERVER && MODE === 'run' && Date.now() < catchUpUntil && chat && keep.has(chat) && isCatchUpNew({ ts: m.messageTimestamp, lastTs: lastKey[chat]?.ts || 0, now: Date.now() });
+      const missed = SERVER && MODE === 'run' && wasMissed(m);
+      if (missed) forwarded++;
       take(m, !!missed);
     }
+    if ((messages || []).length) console.log('[catch-up] history batch ' + messages.length + ' messages, ' + forwarded + ' forwarded' + (syncType !== undefined ? ', syncType ' + syncType : ''));
+    saveSeen();
   });
   // An edit can also arrive as an update of the original message (same id scheme as above, so it is saved once).
   sock.ev.on('messages.update', (ups) => { for (const u of ups) { const em = u.update?.message; if (u.key && (em?.editedMessage || em?.protocolMessage?.editedMessage)) { try { take({ key: u.key, message: em, messageTimestamp: Math.floor(Date.now() / 1000) }, true); } catch (e) { console.log('edit update: ' + e.message); } } } });
@@ -685,7 +760,7 @@ function connect() {
   // Backlog after a zombie/reconnect arrives as 'append' with old timestamps and was
   // dropped by the 5-minute fresh rule. A school message newer than the last forwarded
   // one for that chat (within catch-up age) is missed mail, however it arrives.
-  const missed = (m) => { const chat = m.key?.remoteJid; return !!(chat && keep.has(chat) && isCatchUpNew({ ts: m.messageTimestamp, lastTs: lastKey[chat]?.ts || 0, now: Date.now() })); };
+  const missed = (m) => wasMissed(m);
   sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of [...messages].sort((a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0))) if (!catchAsked(m)) take(m, type === 'notify' || fresh(m) || missed(m)); });
   return sock;
 }

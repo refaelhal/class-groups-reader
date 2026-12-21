@@ -34,3 +34,71 @@ export function isCatchUpNew({ ts, lastTs = 0, now, maxAgeMs = CATCHUP_MAX_AGE_M
   const ageLimit = lastTs > 0 ? maxAgeMs : 12 * 3600_000; // no anchor for a chat: only recent, never replay its whole history
   return t > lastTs * 1000 && t <= now + 60_000 && now - t < ageLimit;
 }
+
+export const FULL_SYNC_MIN_INTERVAL_MS = 20 * 60_000; // full-history-on-demand is heavy for his phone: at most this often
+export const ANCHOR_FETCH_MIN_INTERVAL_MS = 60 * 60_000; // per-chat real-anchor history ask cadence in the sweep
+export const GAP_FILL_MIN_GAP_S = 600; // a live message >10 min after the previous one in that chat may hide a gap before it
+
+/**
+ * Decide whether a message found via history sync / append backlog was missed and must be forwarded.
+ * 21 Dec fix2: the old rule (ts strictly after the last forwarded message) can never recover a missed
+ * message that is OLDER than a later message that did arrive live, and it dropped a missed message in
+ * the same second as the last forwarded one. Now: watermark rule as before, PLUS gap-fill — a message
+ * from after seen-recording began (seenSince, seconds) whose id was never forwarded live is missed,
+ * wherever it sits relative to the watermark. Messages from before seen-recording began keep the
+ * watermark rule only, so deploying this never replays old history.
+ */
+export function historyDecision({ id, ts, lastTs = 0, lastId = '', seenIds = null, seenSince = 0, now, maxAgeMs = CATCHUP_MAX_AGE_MS }) {
+  const t = Number(ts) * 1000;
+  if (!t || t > now + 60_000) return false;
+  const ageLimit = lastTs > 0 ? maxAgeMs : 12 * 3600_000; // no anchor for a chat: only recent, never replay its whole history
+  if (now - t >= ageLimit) return false;
+  if (seenIds && id && seenIds.has(id)) return false; // already forwarded (live or earlier catch-up)
+  if (t > lastTs * 1000) return true; // newer than anything forwarded: missed (or same-second, below)
+  if (t === lastTs * 1000 && id && id !== lastId) return true; // same second as last forwarded, different message
+  // Gap-fill: arrived after seen-recording began and never forwarded => it was missed, even though a
+  // newer message in the same chat did arrive. Before seen-recording began we cannot prove that.
+  return !!(seenSince && Number(ts) >= seenSince && id && !(seenIds && seenIds.has(id)));
+}
+
+/** Throttle for the heavy full-history-on-demand request. */
+export function shouldRequestFullSync({ now, lastAt = 0, minIntervalMs = FULL_SYNC_MIN_INTERVAL_MS }) {
+  return now - lastAt >= minIntervalMs;
+}
+
+/**
+ * Peer-data-operation request asking his phone for a full/recent history sync on demand
+ * (FULL_HISTORY_SYNC_ON_DEMAND = 6 in WAProto PeerDataOperationRequestType, Baileys 7.0.0).
+ * Unlike fetchMessageHistory (older-than-anchor only, and the anchor must be a real message),
+ * this asks the phone to re-send recent history including the newest messages of each chat —
+ * the only route that can recover a missed message that is still the newest in its chat.
+ * Config mirrors what Baileys registers with syncFullHistory, with group history and
+ * on-demand readiness switched on and the window bounded to a week.
+ */
+export function buildFullHistorySyncRequest(requestId) {
+  return {
+    peerDataOperationRequestType: 6, // FULL_HISTORY_SYNC_ON_DEMAND
+    fullHistorySyncOnDemandRequest: {
+      requestMetadata: { requestId },
+      historySyncConfig: {
+        storageQuotaMb: 10240,
+        inlineInitialPayloadInE2EeMsg: true,
+        recentSyncDaysLimit: 7,
+        fullSyncDaysLimit: 7,
+        fullSyncSizeMbLimit: 200,
+        thumbnailSyncDaysLimit: 7,
+        supportCallLogHistory: false,
+        supportBotUserAgentChatHistory: true,
+        supportCagReactionsAndPolls: true,
+        supportBizHostedMsg: true,
+        supportRecentSyncChunkMessageCountTuning: true,
+        supportHostedGroupMsg: true,
+        supportFbidBotChatHistory: true,
+        supportMessageAssociation: true,
+        supportGroupHistory: true,
+        onDemandReady: true,
+        completeOnDemandReady: true,
+      },
+    },
+  };
+}

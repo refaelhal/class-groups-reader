@@ -22,6 +22,9 @@ import { isZombie, backoffMs, historyDecision, shouldRequestFullSync, buildFullH
 import { startCal, handleOps, postDone } from './cal.mjs';
 import { maybeMuseCal, museJid, maybeDiscover, extractTextDeep } from './muse-cal.mjs';
 import { startMuseWeb } from './muse-web.mjs';
+// 21 Dec (his "לעצור את Muse" in the school-tracker channel): Muse's calendar routes (public page + mailbox) are off.
+// Only Claude in the school-tracker channel changes his calendars now. Set MUSE_ROUTES=on in /etc/wa-reader.env to turn them back on.
+const MUSE_ON = (process.env.MUSE_ROUTES || '').trim() === 'on';
 import { startMuseMail } from './muse-mail.mjs';
 import { showMedia } from './show.mjs';
 
@@ -204,7 +207,7 @@ function take(m, live = false) {
   if (SERVER && MODE === 'run' && museJid() && (chat === museJid() || m.key.remoteJidAlt === museJid())) {
     if (live) {
       const text = extractTextDeep(m.message);
-      maybeMuseCal({ chat, fromMe: !!m.key.fromMe, text }, (req) => handleOps(req, 'muse-wa')).catch((e) => console.log('[muse-cal] ' + e.message));
+      if (MUSE_ON) maybeMuseCal({ chat, fromMe: !!m.key.fromMe, text }, (req) => handleOps(req, 'muse-wa')).catch((e) => console.log('[muse-cal] ' + e.message));
     }
     return;
   }
@@ -214,7 +217,7 @@ function take(m, live = false) {
   if (SERVER && MODE === 'run' && live && !m.key.fromMe && !museJid()) {
     const text = extractTextDeep(m.message);
     if (text.includes('[[muse-cal-discover v1]]')) {
-      maybeDiscover({ chat, fromMe: false, live: true, text, ts: Number(m.messageTimestamp) || Math.floor(Date.now() / 1000) }, postDiscover).catch((e) => console.log('[muse-cal] ' + e.message));
+      if (MUSE_ON) maybeDiscover({ chat, fromMe: false, live: true, text, ts: Number(m.messageTimestamp) || Math.floor(Date.now() / 1000) }, postDiscover).catch((e) => console.log('[muse-cal] ' + e.message));
       return;
     }
   }
@@ -697,7 +700,7 @@ function connect() {
     if (u.connection === 'open') {
       everOpen = true; isOpen = true; lastBeat = Date.now(); probeFails = 0; wdAttempt = 0;
       console.log('Connected');
-      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats }); startMuseWeb((req) => handleOps(req, 'muse-web')); startMuseMail((req) => handleOps(req, 'muse-mail'), (r) => postDone(`request muse-mail${r.id ? ' (' + r.id + ')' : ''}: rejected ${r.status}, from ${r.from || '?'}, text ${r.textLen} chars, html ${r.htmlLen} chars, nothing changed`)); } // once per start: hello tells Claude the server is up; startCal + startMuseWeb (public-page route, OFF until MUSE_CAL_URL+MUSE_CAL_SECRET vault secrets are set)
+      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats }); if (MUSE_ON) { startMuseWeb((req) => handleOps(req, 'muse-web')); startMuseMail((req) => handleOps(req, 'muse-mail'), (r) => postDone(`request muse-mail${r.id ? ' (' + r.id + ')' : ''}: rejected ${r.status}, from ${r.from || '?'}, text ${r.textLen} chars, html ${r.htmlLen} chars, nothing changed`)); } } // once per start: hello tells Claude the server is up; startCal + startMuseWeb (public-page route, OFF until MUSE_CAL_URL+MUSE_CAL_SECRET vault secrets are set)
       try {
         const all = await sock.groupFetchAllParticipating();
         for (const [jid, g] of Object.entries(all)) {

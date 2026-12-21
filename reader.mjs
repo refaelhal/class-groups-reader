@@ -18,7 +18,7 @@ import { mkdirSync, rmSync, readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, createHash } from 'node:crypto';
 import { wakeAdd, wakeHello, wakeHelloAgain, postDiscover } from './wake.mjs';
-import { isZombie, backoffMs, isCatchUpNew, PROBE_MS, PROBE_TIMEOUT_MS } from './watchdog.mjs';
+import { isZombie, backoffMs, isCatchUpNew, PROBE_MS, PROBE_TIMEOUT_MS, SWEEP_MS } from './watchdog.mjs';
 import { startCal, handleOps, postDone } from './cal.mjs';
 import { maybeMuseCal, museJid, maybeDiscover, extractTextDeep } from './muse-cal.mjs';
 import { startMuseWeb } from './muse-web.mjs';
@@ -565,12 +565,21 @@ const beat = () => { lastBeat = Date.now(); };
 // Ask his phone for recent history of each school chat; the history handler forwards
 // only what is newer than the last forwarded message (see messaging-history.set).
 function catchUp(sock) {
-  catchUpUntil = Date.now() + 3 * 60_000;
+  // 21 Dec: catch-up only on reconnect missed a whole morning (socket looked open,
+  // probes passed, nothing delivered). Sweep periodically too; dedupe is by
+  // lastKey[chat].ts + forwardedIds, so re-asking is harmless.
+  catchUpUntil = Date.now() + 10 * 60_000;
+  let i = 0;
   for (const chat of keep) {
-    const a = { id: '3EB0' + randomBytes(9).toString('hex').toUpperCase(), fromMe: true, ts: Math.floor(Date.now() / 1000) };
-    sock.fetchMessageHistory(30, { remoteJid: chat, id: a.id, fromMe: true }, a.ts * 1000).catch((e) => console.log('[watchdog] catch-up ask: ' + e.message));
+    const ask = () => {
+      if (!isOpen || curSock !== sock) return;
+      const a = { id: '3EB0' + randomBytes(9).toString('hex').toUpperCase(), fromMe: true, ts: Math.floor(Date.now() / 1000) };
+      sock.fetchMessageHistory(50, { remoteJid: chat, id: a.id, fromMe: true }, a.ts * 1000).catch((e) => console.log('[watchdog] catch-up ask: ' + e.message));
+    };
+    setTimeout(ask, (i++) * 1500).unref?.();
   }
 }
+if (SERVER && MODE === 'run') setInterval(() => { if (isOpen && curSock) catchUp(curSock); }, SWEEP_MS).unref();
 function forceReconnect(why) {
   console.log('[watchdog] ' + why + ' — forcing reconnect');
   wdTripped = true; isOpen = false; probeFails = 0;
@@ -584,7 +593,7 @@ if (SERVER && MODE === 'run') setInterval(async () => {
   if (!isOpen || stop || !curSock) return;
   try {
     await Promise.race([curSock.fetchBlocklist(), new Promise((_, no) => setTimeout(() => no(new Error('probe timeout')), PROBE_TIMEOUT_MS))]);
-    probeFails = 0; beat();
+    probeFails = 0; // NOTE: no beat() here — a passing probe does not prove message delivery (21 Dec)
   } catch (e) { probeFails++; console.log('[watchdog] probe failed (' + probeFails + '): ' + e.message); }
   if (isZombie({ now: Date.now(), lastBeat, isOpen, probeFails })) forceReconnect('zombie socket (silent ' + Math.round((Date.now() - lastBeat) / 60000) + 'm, probeFails ' + probeFails + ')');
 }, PROBE_MS).unref();
@@ -658,7 +667,9 @@ function connect() {
   sock.ev.on('messaging-history.set', ({ chats, contacts, messages, syncType }) => {
     contactNames(contacts || []);
     for (const c of chats || []) if (c.id && c.name && !groups[c.id]?.name) { groups[c.id] = { ...groups[c.id], name: c.name, kind: isJidGroup(c.id) ? 'group' : 'dm' }; groupsDirty = true; }
-    for (const m of messages || []) {
+    // Oldest first: forwarding the newest first would advance lastKey past older
+    // missed messages and they would then look already-forwarded and be dropped.
+    for (const m of [...(messages || [])].sort((a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0))) {
       if (catchAsked(m)) continue;
       // Catch-up after a (watchdog) reconnect: a school message newer than the last one
       // forwarded for that chat was missed while the socket was a zombie/down — send it now.
@@ -671,7 +682,11 @@ function connect() {
   sock.ev.on('messages.update', (ups) => { for (const u of ups) { const em = u.update?.message; if (u.key && (em?.editedMessage || em?.protocolMessage?.editedMessage)) { try { take({ key: u.key, message: em, messageTimestamp: Math.floor(Date.now() / 1000) }, true); } catch (e) { console.log('edit update: ' + e.message); } } } });
   // His own messages sent from his phone can arrive as 'append'; a fresh one (under 5 min old) is new, not history.
   const fresh = (m) => Number(m.messageTimestamp) > Date.now() / 1000 - 300; // own phone sends AND fresh incoming appends (AI/business chats may not use 'notify')
-  sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of messages) if (!catchAsked(m)) take(m, type === 'notify' || fresh(m)); });
+  // Backlog after a zombie/reconnect arrives as 'append' with old timestamps and was
+  // dropped by the 5-minute fresh rule. A school message newer than the last forwarded
+  // one for that chat (within catch-up age) is missed mail, however it arrives.
+  const missed = (m) => { const chat = m.key?.remoteJid; return !!(chat && keep.has(chat) && isCatchUpNew({ ts: m.messageTimestamp, lastTs: lastKey[chat]?.ts || 0, now: Date.now() })); };
+  sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of [...messages].sort((a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0))) if (!catchAsked(m)) take(m, type === 'notify' || fresh(m) || missed(m)); });
   return sock;
 }
 let sock = connect();

@@ -27,10 +27,12 @@ test('backoff grows and caps', () => {
   assert.deepEqual([0, 1, 2, 3, 4, 99].map(backoffMs), [3_000, 15_000, 60_000, 300_000, 300_000, 300_000]);
 });
 
-test('catch-up forwards only messages after the last forwarded one, within 12h', () => {
+test('catch-up forwards only messages after the last forwarded one, within 72h with an anchor', () => {
   const ts = Math.floor(now / 1000);
   assert.equal(isCatchUpNew({ ts, lastTs: ts - 3600, now }), true); // missed an hour ago
   assert.equal(isCatchUpNew({ ts: ts - 3600, lastTs: ts - 3600, now }), false); // already forwarded
-  assert.equal(isCatchUpNew({ ts: ts - 13 * 3600, lastTs: 0, now }), false); // too old
+  assert.equal(isCatchUpNew({ ts: ts - 13 * 3600, lastTs: 0, now }), false); // no anchor: too old to replay
+  assert.equal(isCatchUpNew({ ts: ts - 30 * 3600, lastTs: ts - 40 * 3600, now }), true); // missed yesterday, anchor exists
+  assert.equal(isCatchUpNew({ ts: ts - 80 * 3600, lastTs: ts - 90 * 3600, now }), false); // beyond 72h
   assert.equal(isCatchUpNew({ ts: ts + 3600, lastTs: 0, now }), false); // future junk
 });

@@ -105,8 +105,12 @@ async function list(prefix, limit = 1000) {
 // The session folder travels as an encrypted tar.gz, split into chunks under state:0, state:1, ...
 const CHUNK = 1_400_000;
 async function loadState() {
-  rmSync(DIR, { recursive: true, force: true });
+  // 21 Dec: this used to delete the whole session folder. On the server that folder (/var/lib/wa-reader) sits in a
+  // root-owned parent, so deleting the folder itself failed, the reader crashed at every start, and after he logged
+  // the old device out nothing ran at all. It also took the saved school files with it. Now only the WhatsApp sign-in
+  // files are removed; the folder, the saved files and the seen lists stay.
   mkdirSync(DIR, { recursive: true });
+  if (SERVER) wipeSession(); else { rmSync(DIR, { recursive: true, force: true }); mkdirSync(DIR, { recursive: true }); }
   const rows = (await list('state:')).sort((a, b) => Number(a.k.slice(6)) - Number(b.k.slice(6)));
   if (!rows.length) return false;
   storedChunks = rows.length;

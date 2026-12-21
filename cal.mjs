@@ -334,7 +334,7 @@ async function run(o) {
   if (o.op === 'msgs') return readMsgs(o);
   if (o.op === 'relink') { // 21 Dec: start a 20-minute pairing window (the device is logged out by him on his phone, never here)
     if (!hooks.relink) throw new Error('relink is not available');
-    return hooks.relink();
+    return hooks.relink({ phone: o.phone });
   }
   if (o.op === 'status') { // 21 Dec: counts only (never names or text): is WhatsApp delivering live, and why a school message is dropped
     if (!hooks.status) throw new Error('status is not available');

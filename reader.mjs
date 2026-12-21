@@ -330,16 +330,26 @@ if (SERVER) {
   } catch {}
 }
 let whisper = null; const waiting = new Map(); const inMedia = new Set();
+let whisperErr = ''; // last words the transcriber printed on failure (no message content), shown in the transcribe op's error
 function transcriber() {
   if (whisper) return whisper;
   // The free server has 1 GB: 'medium' doesn't fit there (it swapped or died, and the voice note stayed unread).
-  const p = spawn('python3', ['transcribe.py'], { stdio: ['pipe', 'pipe', 'ignore'], env: { ...process.env, WHISPER_MODEL: process.env.WHISPER_MODEL || (SERVER ? 'small' : 'medium') } });
-  const ready = new Promise((ok) => {
+  const p = spawn('python3', ['transcribe.py'], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, WHISPER_MODEL: process.env.WHISPER_MODEL || (SERVER ? 'small' : 'medium') } });
+  let tail = '';
+  p.stderr.on('data', (d) => { tail = (tail + d).slice(-600); });
+  // 21 Dec: if the model never loads (crash, missing package, out of memory), `ready` used to wait forever and a
+  // transcribe request blocked the calendar queue. Now it fails after 4 min or when the process exits.
+  let fail;
+  const ready = new Promise((ok, no) => {
+    fail = no;
     createInterface({ input: p.stdout }).on('line', (l) => {
       try { const j = JSON.parse(l); if (j.ready) return ok(); waiting.get(j.path)?.(j); waiting.delete(j.path); } catch {}
     });
+    setTimeout(() => no(new Error('the transcriber did not start within 4 min')), 240_000).unref?.();
   });
-  p.on('exit', () => { whisper = null; for (const [, f] of waiting) f({ error: 'exit' }); waiting.clear(); });
+  ready.catch(() => {});
+  p.on('error', (e) => fail(e));
+  p.on('exit', (code) => { whisperErr = (tail.trim().split('\n').pop() || '').slice(0, 300); console.log('[voice] transcriber exited ' + code + ': ' + whisperErr); fail(new Error('the transcriber stopped (' + code + '): ' + whisperErr)); whisper = null; for (const [, f] of waiting) f({ error: 'exit' }); waiting.clear(); });
   whisper = { p, ready };
   return whisper;
 }
@@ -347,7 +357,7 @@ async function transcribe(buf) {
   const path = `/tmp/voice-${Date.now()}-${Math.random().toString(36).slice(2)}.ogg`;
   writeFileSync(path, buf);
   const w = transcriber();
-  await w.ready;
+  try { await w.ready; } catch (e) { try { w.p.kill(); } catch {} whisper = null; rmSync(path, { force: true }); throw e; }
   return new Promise((ok) => { const t = setTimeout(() => ok(''), 180_000); waiting.set(path, (j) => { clearTimeout(t); ok(j.text || ''); }); w.p.stdin.write(path + '\n'); });
 }
 function saveRec(key, rec) { put([{ k: key, v: JSON.stringify(rec) }]).catch((e) => console.log('[save] ' + e.message)); }

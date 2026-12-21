@@ -342,7 +342,7 @@ async function run(o) {
     if (!hooks.transcribe) throw new Error('transcription is not available');
     const { chat, id } = msgRef(o.msg);
     const f = await hooks.getFile(chat, id, o);
-    const text = await hooks.transcribe(f.buf);
+    const text = await Promise.race([hooks.transcribe(f.buf), new Promise((_, no) => setTimeout(() => no(new Error('transcription took over 5 min')), 300_000))]);
     if (!text) throw new Error('the voice note could not be transcribed');
     return { name: f.name || '', mime: f.mime || '', bytes: f.buf.length, source: f.source || '', transcript: text };
   }

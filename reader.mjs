@@ -198,6 +198,20 @@ function myVote(m, upd) {
   return null;
 }
 const forwardedIds = new Set(); // chat:id already sent to Claude this run (catch-up dedupe)
+// 21 Dec (his "a message just came in the לשון group" but nothing arrived): counts only, read back with the
+// `status` op, so Claude can see whether WhatsApp delivers anything live and why a school message is dropped.
+const diag = { startedAt: Date.now(), upserts: 0, upsertMsgs: 0, byType: {}, schoolMsgs: 0, schoolLive: 0, schoolNoBody: 0, stubErrors: {}, lastUpsertAt: 0, lastSchoolAt: 0, lastSchoolLiveAt: 0, historyBatches: 0, historyMsgs: 0, lastHistoryAt: 0, opens: 0, closes: {}, lastOpenAt: 0, lastCloseAt: 0 };
+function diagSchool(m, live) {
+  const chat = m?.key?.remoteJid;
+  if (!chat || !keep.has(chat)) return;
+  diag.schoolMsgs++; diag.lastSchoolAt = Date.now();
+  if (live) { diag.schoolLive++; diag.lastSchoolLiveAt = Date.now(); }
+  if (!m.message) {
+    diag.schoolNoBody++;
+    const why = String((m.messageStubParameters || [])[0] || ('stub ' + (m.messageStubType ?? 'none'))).slice(0, 60);
+    diag.stubErrors[why] = (diag.stubErrors[why] || 0) + 1;
+  }
+}
 function take(m, live = false) {
   const chat = m.key?.remoteJid;
   if (!chat || chat.endsWith('@broadcast') || chat.endsWith('@newsletter') || !m.message) return;
@@ -716,9 +730,10 @@ function connect() {
       await postCode(code.match(/.{1,4}/g).join('-'));
     }
     if (u.connection === 'open') {
+      diag.opens++; diag.lastOpenAt = Date.now();
       everOpen = true; isOpen = true; lastBeat = Date.now(); probeFails = 0; wdAttempt = 0;
       console.log('Connected');
-      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr }); if (MUSE_ON) { startMuseWeb((req) => handleOps(req, 'muse-web')); startMuseMail((req) => handleOps(req, 'muse-mail'), (r) => postDone(`request muse-mail${r.id ? ' (' + r.id + ')' : ''}: rejected ${r.status}, from ${r.from || '?'}, text ${r.textLen} chars, html ${r.htmlLen} chars, nothing changed`)); } } // once per start: hello tells Claude the server is up; startCal + startMuseWeb (public-page route, OFF until MUSE_CAL_URL+MUSE_CAL_SECRET vault secrets are set)
+      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr, status: () => ({ ...diag, isOpen, lastBeat, probeFails, now: Date.now(), keepChats: keep.size, me: !!state.creds?.me }) }); if (MUSE_ON) { startMuseWeb((req) => handleOps(req, 'muse-web')); startMuseMail((req) => handleOps(req, 'muse-mail'), (r) => postDone(`request muse-mail${r.id ? ' (' + r.id + ')' : ''}: rejected ${r.status}, from ${r.from || '?'}, text ${r.textLen} chars, html ${r.htmlLen} chars, nothing changed`)); } } // once per start: hello tells Claude the server is up; startCal + startMuseWeb (public-page route, OFF until MUSE_CAL_URL+MUSE_CAL_SECRET vault secrets are set)
       try {
         const all = await sock.groupFetchAllParticipating();
         for (const [jid, g] of Object.entries(all)) {
@@ -740,6 +755,7 @@ function connect() {
     if (u.connection === 'close') {
       const code = u.lastDisconnect?.error?.output?.statusCode;
       console.log('Closed: ' + code);
+      diag.closes[String(code)] = (diag.closes[String(code)] || 0) + 1; diag.lastCloseAt = Date.now();
       isOpen = false;
       if (code === DisconnectReason.loggedOut) { loggedOut = true; stop = true; return; }
       if (!stop && gen === connect.gen && !reconnectTimer) reconnectTimer = setTimeout(() => { reconnectTimer = null; if (!stop && !isOpen) connect(); }, wdTripped ? backoffMs(wdAttempt++) : 3000);
@@ -764,6 +780,7 @@ function connect() {
     // missed messages and they would then look already-forwarded and be dropped.
     // 21 Dec fix2: no 10-minute catch-up window any more (a slow answer from his phone was
     // dropped by it); wasMissed() alone decides, whenever the batch arrives.
+    diag.historyBatches++; diag.historyMsgs += (messages || []).length; diag.lastHistoryAt = Date.now();
     let forwarded = 0;
     for (const m of [...(messages || [])].sort((a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0))) {
       if (catchAsked(m)) continue;
@@ -782,7 +799,7 @@ function connect() {
   // dropped by the 5-minute fresh rule. A school message newer than the last forwarded
   // one for that chat (within catch-up age) is missed mail, however it arrives.
   const missed = (m) => wasMissed(m);
-  sock.ev.on('messages.upsert', ({ messages, type }) => { for (const m of [...messages].sort((a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0))) if (!catchAsked(m)) take(m, type === 'notify' || fresh(m) || missed(m)); });
+  sock.ev.on('messages.upsert', ({ messages, type }) => { diag.upserts++; diag.upsertMsgs += messages.length; diag.byType[type] = (diag.byType[type] || 0) + messages.length; diag.lastUpsertAt = Date.now(); for (const m of messages) diagSchool(m, type === 'notify' || fresh(m)); for (const m of [...messages].sort((a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0))) if (!catchAsked(m)) take(m, type === 'notify' || fresh(m) || missed(m)); });
   return sock;
 }
 let sock = connect();

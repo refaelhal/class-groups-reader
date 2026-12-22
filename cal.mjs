@@ -3,7 +3,8 @@
 // pull request refaelhal/school-tracker #293 (marker <!-- school-cal v1 --> + a JSON block). This server checks that
 // pull request every 5 s (cheap: GitHub answers 304 when nothing is new, which doesn't count), makes the change in iCloud with his app
 // password (from the locked vault), and answers with a result comment (<!-- school-cal-done v1 -->), which wakes Claude.
-// Only his school calendars can be touched (21 Dec: a third one, "פעולות - פנימיה / בית ספר", for trips and school events). Repeating events are never changed. Values are never logged.
+// Only his school calendars can be touched (21 Dec: a third one, "פעולות - פנימיה / בית ספר", for trips and school events;
+// 22 Dec: "School" renamed "מטלות בית ספר", plus "מטלות בית ספר - הושלמו" for finished items). Repeating events are never changed. Values are never logged.
 import { readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -14,9 +15,14 @@ const PR = Number(process.env.WAKE_PR || 293);
 const OWNER = REPO.split('/')[0];
 // 21 Dec (his ask in the school-tracker channel): third calendar for school and dorm events (trips, activities).
 const EVENTS_CAL = 'פעולות - פנימיה / בית ספר';
-const ALLOWED = ['School', 'שיעורים בבית ספר', EVENTS_CAL];
+// 22 Dec (his ask in the school-tracker channel): "School" is renamed "מטלות בית ספר" (darker green), and finished items
+// move to a new calendar "מטלות בית ספר - הושלמו". Each calendar is a group of names, so an old name still finds it.
+const TASKS_CAL = 'מטלות בית ספר', DONE_CAL = 'מטלות בית ספר - הושלמו';
+const NAMES = [[TASKS_CAL, 'School'], [DONE_CAL], ['שיעורים בבית ספר'], [EVENTS_CAL]];
+const ALLOWED = NAMES.flat();
 // Names are compared loosely (spaces, dash and slash kinds, Hebrew geresh/gershayim), so a typed name finds the iCloud one.
 const calKey = (s) => String(s || '').normalize('NFC').replace(/[\s\u200e\u200f\-\u2010-\u2015\/\\|]+/g, '').replace(/[״“”"]/g, '"').replace(/[׳’']/g, "'").toLowerCase();
+export const calGroup = (name) => NAMES.find((g) => g.some((a) => calKey(a) === calKey(name))) || null;
 const STATE = (process.env.WA_DIR || '/tmp') + '/cal-seen.json';
 const IN = '<!-- school-cal v1 -->';
 const OUT = '<!-- school-cal-done v1 -->';
@@ -70,7 +76,7 @@ function readWhen(p) {
 }
 
 // ---------- CalDAV ----------
-let cals = null, auth = '';
+let cals = null, auth = '', homeUrl = '', colors = {};
 async function dav(url, method, { depth, body, headers = {} } = {}) {
   const r = await fetch(url, { method, headers: { authorization: auth, ...(depth != null ? { depth: String(depth) } : {}), ...headers }, body, signal: AbortSignal.timeout(30_000) });
   if (r.status === 401) throw new Error('iCloud refused the email or app password (401)');
@@ -87,17 +93,29 @@ async function calendars() {
   const principal = new URL(hrefOf(tag(x1, 'current-user-principal')[0]), root).toString();
   const x2 = await (await dav(principal, 'PROPFIND', { depth: 0, body: P + '<c:calendar-home-set/></d:prop></d:propfind>', headers: { 'content-type': 'application/xml' } })).text();
   const home = new URL(hrefOf(tag(x2, 'calendar-home-set')[0]), principal).toString();
-  const x3 = await (await dav(home, 'PROPFIND', { depth: 1, body: P + '<d:displayname/><d:resourcetype/></d:prop></d:propfind>', headers: { 'content-type': 'application/xml' } })).text();
-  cals = {};
-  for (const r of tag(x3, 'response')) if (/calendar/.test(tag(r, 'resourcetype')[0] || '')) cals[xmlDecode((tag(r, 'displayname')[0] || '').trim())] = new URL(hrefOf(r), home).toString();
+  const x3 = await (await dav(home, 'PROPFIND', { depth: 1, body: '<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="http://apple.com/ns/ical/"><d:prop><d:displayname/><d:resourcetype/><a:calendar-color/></d:prop></d:propfind>', headers: { 'content-type': 'application/xml' } })).text();
+  homeUrl = home; cals = {}; colors = {};
+  for (const r of tag(x3, 'response')) if (/calendar/.test(tag(r, 'resourcetype')[0] || '')) {
+    const n = xmlDecode((tag(r, 'displayname')[0] || '').trim());
+    cals[n] = new URL(hrefOf(r), home).toString();
+    colors[n] = (tag(r, 'calendar-color')[0] || '').trim();
+  }
   return cals;
 }
+async function calFind(name) { // [iCloud name, url] of a school calendar, by any of its names (null if it isn't there)
+  const g = calGroup(name);
+  if (!g) throw new Error(`calendar "${name}" is not one of the school calendars (${ALLOWED.join(' | ')})`);
+  for (let pass = 0; pass < 2; pass++) {
+    const all = await calendars();
+    for (const want of [name, ...g]) { const hit = Object.entries(all).find(([k]) => calKey(k) === calKey(want)); if (hit) return hit; }
+    cals = null; // maybe renamed or made since the last look
+  }
+  return null;
+}
 async function calUrl(name) {
-  if (!ALLOWED.some((a) => calKey(a) === calKey(name))) throw new Error(`calendar "${name}" is not one of the school calendars (${ALLOWED.join(' | ')})`);
-  const all = await calendars();
-  const u = all[name] || Object.entries(all).find(([k]) => calKey(k) === calKey(name))?.[1];
-  if (!u) { cals = null; throw new Error(`calendar "${name}" not found in iCloud`); }
-  return u;
+  const hit = await calFind(name);
+  if (!hit) throw new Error(`calendar "${name}" not found in iCloud`);
+  return hit[1];
 }
 async function eventsOn(name, date, to) { // raw events of one Israel day (or date..to) in one calendar: [{href, etag, ics, ev}]
   const url = await calUrl(name);
@@ -325,11 +343,131 @@ function times(ev, start, end) {
 }
 const wrap = (ev) => ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//wa-reader//school//EN', 'BEGIN:VEVENT', ...ev.split(/\r?\n/).filter(Boolean).map(fold), 'END:VEVENT', 'END:VCALENDAR', ''].join('\r\n');
 
+// ---------- 22 Dec: the tasks calendar, its color, and the finished-tasks calendar ----------
+// His ask: "School" a darker green and named "מטלות בית ספר"; a new calendar for everything finished, and every
+// item that has passed (or that he says is done) moved there. Only the school calendars' own names are accepted.
+const COLOR_RE = /^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$/;
+const xmlEsc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const colorProp = (c) => `<a:calendar-color${/^#/.test(c) ? ' symbolic-color="custom"' : ''}>${xmlEsc(c.length === 7 ? c + 'FF' : c)}</a:calendar-color>`;
+async function calInfo() {
+  cals = null; await calendars();
+  return NAMES.map((g) => { const hit = Object.keys(cals).find((k) => g.some((a) => calKey(a) === calKey(k))); return { names: g, found: hit || null, color: hit ? colors[hit] : null }; });
+}
+async function calSet(o) { // {calendar, name?, color?}
+  const hit = await calFind(o.calendar);
+  if (!hit) throw new Error(`calendar "${o.calendar}" not found in iCloud`);
+  if (o.name != null && calGroup(o.name) !== calGroup(o.calendar)) throw new Error(`"${o.name}" is not a name of that calendar (${calGroup(o.calendar).join(' | ')})`);
+  if (o.color != null && !COLOR_RE.test(o.color)) throw new Error('color must look like #1B5E20');
+  const props = (o.name != null ? `<d:displayname>${xmlEsc(o.name)}</d:displayname>` : '') + (o.color != null ? colorProp(o.color) : '');
+  if (!props) throw new Error('calset needs name or color');
+  const r = await dav(hit[1], 'PROPPATCH', { body: `<d:propertyupdate xmlns:d="DAV:" xmlns:a="http://apple.com/ns/ical/"><d:set><d:prop>${props}</d:prop></d:set></d:propertyupdate>`, headers: { 'content-type': 'application/xml; charset=utf-8' } });
+  const txt = await r.text().catch(() => '');
+  if (!(r.status === 207 || r.ok) || /HTTP\/1\.1 (4|5)\d\d/.test(txt)) throw new Error('iCloud refused the change (' + r.status + '): ' + txt.replace(/\s+/g, ' ').slice(0, 300));
+  const after = await calInfo();
+  return { was: hit[0], calendars: after };
+}
+async function mkCal(o) { // {name, color?}
+  if (!calGroup(o.name)) throw new Error(`"${o.name}" is not one of the school calendars`);
+  if (o.color != null && !COLOR_RE.test(o.color)) throw new Error('color must look like #8E8E93');
+  const have = await calFind(o.name);
+  if (have) return { exists: have[0], calendars: await calInfo() };
+  const url = homeUrl + randomUUID().toUpperCase() + '/';
+  const body = `<c:mkcalendar xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="http://apple.com/ns/ical/"><d:set><d:prop><d:displayname>${xmlEsc(o.name)}</d:displayname>${o.color ? colorProp(o.color) : ''}<c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set></d:prop></d:set></c:mkcalendar>`;
+  const r = await dav(url, 'MKCALENDAR', { body, headers: { 'content-type': 'application/xml; charset=utf-8' } });
+  if (!r.ok) throw new Error('iCloud refused the new calendar (' + r.status + '): ' + (await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 300));
+  return { made: o.name, calendars: await calInfo() };
+}
+const MIME = Object.fromEntries(Object.entries(EXT).map(([m, e]) => [e, m]));
+async function moveEvent(e, toName) { // the whole event, files included, into another school calendar; the original goes only once the copy is checked
+  const d = describe(e);
+  if (d.repeats) throw new Error(`"${d.title}" is a repeating event: not moved`);
+  const dest = await calUrl(toName);
+  if (e.href.startsWith(dest)) return { title: d.title, how: 'already there', files: d.files };
+  const target = dest + e.href.split('/').filter(Boolean).pop();
+  // 1) WebDAV MOVE keeps the event and its files exactly as they are
+  try {
+    const r = await dav(e.href, 'MOVE', { headers: { destination: target, overwrite: 'F' } });
+    if (r.status === 201 || r.status === 204) {
+      const g = await dav(target, 'GET');
+      if (g.ok) {
+        const files = attachNames(unfold(await g.text()));
+        const left = await dav(e.href, 'GET');
+        if (left.status === 404) return { title: d.title, how: 'move', files };
+        await left.text().catch(() => {});
+      }
+    }
+  } catch {}
+  // 2) copy without the files, add each file again from its bytes under its own name, check, then delete the original
+  const lines = e.ics.split(/\r?\n/).filter(Boolean);
+  const att = lines.filter((l) => /^ATTACH[;:]/.test(l));
+  const body = lines.filter((l) => !/^ATTACH[;:]/.test(l)).map(fold).join('\r\n') + '\r\n';
+  const p = await dav(target, 'PUT', { body, headers: { 'content-type': 'text/calendar; charset=utf-8', 'if-none-match': '*' } });
+  if (!p.ok) throw new Error(`"${d.title}": iCloud refused the copy (${p.status}): ` + (await p.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 200));
+  const want = [];
+  try {
+    for (const line of att) {
+      const i = line.search(/:(?=[^"]*("[^"]*"[^"]*)*$)/);
+      const params = line.slice(0, i), value = line.slice(i + 1).trim();
+      const name = attachNames(line)[0] || 'file';
+      const buf = await fileBytes(params, value);
+      const ext = (/\.([A-Za-z0-9]{1,5})$/.exec(name) || [])[1] || '';
+      const mime = (/FMTTYPE=([^;:]+)/i.exec(params) || [])[1] || MIME[ext.toLowerCase()] || 'application/octet-stream';
+      let ok = false, err = '';
+      for (const disp of dispositions(name, mime)) {
+        const r = await dav(target + '?action=attachment-add', 'POST', { body: buf, headers: { 'content-type': mime, 'content-disposition': disp } });
+        if (r.ok) { ok = true; break; }
+        err = String(r.status);
+      }
+      if (!ok) throw new Error(`file "${name}" (${err})`);
+      want.push(name);
+    }
+    // the upload header can't carry a Hebrew name cleanly, so put each file's own name back
+    const g = await dav(target, 'GET');
+    const now = attachNames(unfold(await g.text()));
+    const fixes = now.map((n, k) => ({ from: n, to: want[k] })).filter((x) => x.to && x.from !== x.to);
+    if (fixes.length) await renameFiles(target, fixes);
+    const g2 = await dav(target, 'GET');
+    const files = attachNames(unfold(await g2.text()));
+    if (files.length !== att.length) throw new Error(`copy has ${files.length} of ${att.length} files`);
+    const del = await dav(e.href, 'DELETE', { headers: e.etag ? { 'if-match': e.etag } : {} });
+    if (!del.ok && del.status !== 404) throw new Error('iCloud refused to delete the original (' + del.status + '); the copy stays too');
+    return { title: d.title, how: 'copy', files };
+  } catch (err) {
+    await dav(target, 'DELETE').catch(() => {}); // undo the half copy; the original was not touched
+    throw new Error(`"${d.title}" not moved: ${err.message}`);
+  }
+}
+const endOf = (e) => { // the moment an event ends (all-day: the start of its end date, Israel time)
+  const s = readWhen(prop(e.ev, 'DTEND')) || readWhen(prop(e.ev, 'DTSTART')) || '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return ilToUtc(s + ' 00:00').getTime() + (prop(e.ev, 'DTEND') ? 0 : 86400_000);
+  return /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(s) ? ilToUtc(s).getTime() : NaN;
+};
+async function sweep(o = {}) { // move every event of the tasks calendar that ended by `before` (default now) to the finished calendar
+  if (!(await calFind(DONE_CAL))) throw new Error(`calendar "${DONE_CAL}" not found in iCloud`);
+  const before = o.before ? ilToUtc(o.before).getTime() : Date.now();
+  const from = o.from || '2025-08-01';
+  const list = (await eventsOn(TASKS_CAL, from, ilDate(new Date(before)))).filter((e) => endOf(e) <= before);
+  const max = Math.min(o.max || 25, 60);
+  const moved = [], failed = [], skipped = [];
+  for (const e of list) {
+    if (describe(e).repeats) { skipped.push(summary(e)); continue; }
+    if (moved.length + failed.length >= max) break;
+    if (o.dry) { moved.push({ title: summary(e), end: readWhen(prop(e.ev, 'DTEND')) }); continue; }
+    try { moved.push(await moveEvent(e, DONE_CAL)); } catch (err) { failed.push(err.message); }
+  }
+  return { due: list.length, moved: moved.length, failed, skipped, left: Math.max(0, list.length - skipped.length - moved.length - failed.length), items: moved };
+}
+
 async function run(o) {
   if (o.op === 'find') {
     if (o.title || o.uid) { const e = await findOne(o); return o.files ? { ...describe(e, o.full), fileTexts: await attachTexts(e.ev) } : describe(e, o.full); }
     return { events: (await eventsOn(o.calendar, o.date, o.to)).map((e) => ({ ...describe(e, o.full), ...(o.to ? { date: readWhen(prop(e.ev, 'DTSTART'))?.slice(0, 10) } : {}) })) };
   }
+  if (o.op === 'calinfo') return { calendars: await calInfo() };
+  if (o.op === 'calset') return calSet(o);
+  if (o.op === 'mkcal') return mkCal(o);
+  if (o.op === 'move') { const e = await findOne(o); return { moved: await moveEvent(e, o.to), from: o.calendar, to: o.to }; }
+  if (o.op === 'sweep') return sweep(o);
   if (o.op === 'chats') { const sc = hooks.school ? hooks.school() : { keep: [], names: {} }; return { chats: sc.keep.map((j) => ({ jid: j, name: sc.names[j] })) }; }
   if (o.op === 'msgs') return readMsgs(o);
   if (o.op === 'relink') { // 21 Dec: start a 20-minute pairing window (the device is logged out by him on his phone, never here)
@@ -479,7 +617,17 @@ async function fillLessons() {
   if (wrote) console.log(`[cal] lessons: wrote ${wrote}`);
   return false;
 }
-let lessonsAt = 0;
+let lessonsAt = 0, sweepAt = 0;
+// 22 Dec (his ask): from now on, an item of "מטלות בית ספר" moves to "מטלות בית ספר - הושלמו" once it has passed.
+async function autoSweep() {
+  if (!(await calFind(DONE_CAL))) return;
+  const r = await sweep({ max: 20 });
+  if (r.moved || r.failed.length) {
+    console.log(`[cal] sweep: moved ${r.moved}, failed ${r.failed.length}`);
+    await answer(`auto sweep (passed items to "${DONE_CAL}")\n\`\`\`json\n${JSON.stringify({ moved: r.items.map((m) => m.title), failed: r.failed, left: r.left }, null, 1)}\n\`\`\``);
+  }
+  if (r.left) sweepAt = Date.now() - 3600_000 + 120_000; // the rest 2 minutes later
+}
 
 // ---------- the pull request inbox ----------
 let token = '', etag = '', lastId = 0, since = '';
@@ -532,6 +680,7 @@ async function poll() {
   if (!token) return;
   if (!since) { since = new Date().toISOString(); lastId = 0; save(); } // first look ever: start from now, never replay old requests
   if (auth && Date.now() - lessonsAt > 3600_000) { lessonsAt = Date.now(); if (await fillLessons().catch((e) => { console.log('[cal] lessons: ' + e.message); return false; })) lessonsAt = Date.now() - 3600_000 + 120_000; }
+  if (auth && Date.now() - sweepAt > 3600_000) { sweepAt = Date.now(); await autoSweep().catch((e) => console.log('[cal] sweep: ' + e.message)); }
   const r = await gh(`/issues/${PR}/comments?per_page=100&since=${encodeURIComponent(since)}`, { headers: etag ? { 'if-none-match': etag } : {} });
   if (r.status === 304 || !r.ok) return;
   etag = r.headers.get('etag') || '';
@@ -560,4 +709,4 @@ export function startCal(h) {
   tick(); setInterval(tick, 5_000); // 17 Dec: every 5 s (was 20); an unchanged answer (304) costs no GitHub calls
   console.log('[cal] watching for calendar requests');
 }
-export const _test = { lessonsFor, ilToUtc, fold, esc, setProp, times, wrap, run, describe, setHooks: (h) => { hooks = h; }, dispositions, attachNames, fileBin };
+export const _test = { calGroup, endOf, lessonsFor, ilToUtc, fold, esc, setProp, times, wrap, run, describe, setHooks: (h) => { hooks = h; }, dispositions, attachNames, fileBin };

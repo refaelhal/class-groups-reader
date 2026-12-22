@@ -383,14 +383,20 @@ async function moveEvent(e, toName) { // the whole event, files included, into a
   if (d.repeats) throw new Error(`"${d.title}" is a repeating event: not moved`);
   const dest = await calUrl(toName);
   if (e.href.startsWith(dest)) return { title: d.title, how: 'already there', files: d.files };
-  const target = dest + e.href.split('/').filter(Boolean).pop();
+  let target = dest + e.href.split('/').filter(Boolean).pop();
   // 22 Dec: WebDAV MOVE was tried first, but iCloud then rebuilt the files from its own store: names went back to the
   // first upload's and files shared with another event were dropped. So an event is always copied file by file.
   // copy without the files, add each file again from its bytes under its own name, check, then delete the original
   const lines = e.ics.split(/\r?\n/).filter(Boolean);
   const att = lines.filter((l) => /^ATTACH[;:]/.test(l));
-  const body = lines.filter((l) => !/^ATTACH[;:]/.test(l)).map(fold).join('\r\n') + '\r\n';
-  const p = await dav(target, 'PUT', { body, headers: { 'content-type': 'text/calendar; charset=utf-8', 'if-none-match': '*' } });
+  let body = lines.filter((l) => !/^ATTACH[;:]/.test(l)).map(fold).join('\r\n') + '\r\n';
+  let p = await dav(target, 'PUT', { body, headers: { 'content-type': 'text/calendar; charset=utf-8', 'if-none-match': '*' } });
+  if (p.status === 412) { // iCloud allows one UID per account, and the original still holds it until the copy is checked
+    const uid = (prop(e.ev, 'UID')?.value || 'event').replace(/~m[0-9a-z]+$/, '') + '~m' + Date.now().toString(36);
+    body = body.replace(/^UID:.*$/m, 'UID:' + uid);
+    target = dest + encodeURIComponent(uid.replace(/[@~]/g, '-')) + '.ics';
+    p = await dav(target, 'PUT', { body, headers: { 'content-type': 'text/calendar; charset=utf-8', 'if-none-match': '*' } });
+  }
   if (!p.ok) throw new Error(`"${d.title}": iCloud refused the copy (${p.status}): ` + (await p.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 200));
   const want = [];
   try {
@@ -420,7 +426,7 @@ async function moveEvent(e, toName) { // the whole event, files included, into a
     if (files.length !== att.length) throw new Error(`copy has ${files.length} of ${att.length} files`);
     const del = await dav(e.href, 'DELETE', { headers: e.etag ? { 'if-match': e.etag } : {} });
     if (!del.ok && del.status !== 404) throw new Error('iCloud refused to delete the original (' + del.status + '); the copy stays too');
-    return { title: d.title, how: 'copy', files };
+    return { title: d.title, how: 'copy', files, uid: (/^UID:(.*)$/m.exec(body) || [])[1]?.trim() || d.uid };
   } catch (err) {
     await dav(target, 'DELETE').catch(() => {}); // undo the half copy; the original was not touched
     throw new Error(`"${d.title}" not moved: ${err.message}`);

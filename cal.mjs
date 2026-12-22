@@ -397,7 +397,7 @@ async function moveEvent(e, toName) { // the whole event, files included, into a
     for (const line of att) {
       const i = line.search(/:(?=[^"]*("[^"]*"[^"]*)*$)/);
       const params = line.slice(0, i), value = line.slice(i + 1).trim();
-      const name = attachNames(line)[0] || 'file';
+      const name = (attachNames(line)[0] || 'file').replace(/^UTF-8''/i, ''); // an old upload's leftover prefix goes too
       const buf = await fileBytes(params, value);
       const ext = (/\.([A-Za-z0-9]{1,5})$/.exec(name) || [])[1] || '';
       const mime = (/FMTTYPE=([^;:]+)/i.exec(params) || [])[1] || MIME[ext.toLowerCase()] || 'application/octet-stream';

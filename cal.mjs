@@ -384,20 +384,9 @@ async function moveEvent(e, toName) { // the whole event, files included, into a
   const dest = await calUrl(toName);
   if (e.href.startsWith(dest)) return { title: d.title, how: 'already there', files: d.files };
   const target = dest + e.href.split('/').filter(Boolean).pop();
-  // 1) WebDAV MOVE keeps the event and its files exactly as they are
-  try {
-    const r = await dav(e.href, 'MOVE', { headers: { destination: target, overwrite: 'F' } });
-    if (r.status === 201 || r.status === 204) {
-      const g = await dav(target, 'GET');
-      if (g.ok) {
-        const files = attachNames(unfold(await g.text()));
-        const left = await dav(e.href, 'GET');
-        if (left.status === 404) return { title: d.title, how: 'move', files };
-        await left.text().catch(() => {});
-      }
-    }
-  } catch {}
-  // 2) copy without the files, add each file again from its bytes under its own name, check, then delete the original
+  // 22 Dec: WebDAV MOVE was tried first, but iCloud then rebuilt the files from its own store: names went back to the
+  // first upload's and files shared with another event were dropped. So an event is always copied file by file.
+  // copy without the files, add each file again from its bytes under its own name, check, then delete the original
   const lines = e.ics.split(/\r?\n/).filter(Boolean);
   const att = lines.filter((l) => /^ATTACH[;:]/.test(l));
   const body = lines.filter((l) => !/^ATTACH[;:]/.test(l)).map(fold).join('\r\n') + '\r\n';

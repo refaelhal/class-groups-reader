@@ -223,12 +223,25 @@ function diagSchool(m, live) {
   if (!chat || !keep.has(chat)) return;
   diag.schoolMsgs++; diag.lastSchoolAt = Date.now();
   if (live) { diag.schoolLive++; diag.lastSchoolLiveAt = Date.now(); }
-  if (!m.message) {
-    diag.schoolNoBody++;
-    const why = String((m.messageStubParameters || [])[0] || ('stub ' + (m.messageStubType ?? 'none'))).slice(0, 60);
-    diag.stubErrors[why] = (diag.stubErrors[why] || 0) + 1;
-  }
+  const id = m.key?.id;
+  if (m.message) { if (id) bodyIds.add(id); return; }
+  diag.schoolNoBody++;
+  const why = String((m.messageStubParameters || [])[0] || ('stub ' + (m.messageStubType ?? 'none'))).slice(0, 60);
+  diag.stubErrors[why] = (diag.stubErrors[why] || 0) + 1;
+  // 23 Dec (his "the English teacher sent something and you didn't see it"): a school message that arrives without
+  // its text (WhatsApp could not open it on this device) is no longer silent. If its text has not come by 5 minutes
+  // later (WhatsApp retries by itself), say so on #293 with the group, the sender and the time, so Claude tells him.
+  const ts = Number(m.messageTimestamp) || Math.floor(Date.now() / 1000);
+  const rec = { chat: groups[chat]?.name || chat, from: m.pushName || people[m.key?.participant] || '', at: new Date(ts * 1000).toLocaleString('en-GB', { timeZone: 'Asia/Jerusalem', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }), why, stub: m.messageStubType ?? null };
+  diag.noBody = [...(diag.noBody || []), rec].slice(-10);
+  if (!live || !id || !SERVER || MODE !== 'run') return;
+  if (m.messageStubType != null && m.messageStubType !== 2) return; // only "could not decrypt" (CIPHERTEXT), not group events like a new member
+  setTimeout(() => {
+    if (bodyIds.has(id)) return;
+    postDone(`<!-- school-wa v1 alert -->\nA school message reached the server WITHOUT its text: **${rec.chat}** · ${rec.from || 'unknown sender'} · ${rec.at} (${why}). WhatsApp did not resend it within 5 minutes. Ask him to open it on his phone, or check it with a msgs op later.`).catch(() => {});
+  }, 5 * 60_000).unref?.();
 }
+const bodyIds = new Set();
 function take(m, live = false) {
   const chat = m.key?.remoteJid;
   if (!chat || chat.endsWith('@broadcast') || chat.endsWith('@newsletter') || !m.message) return;

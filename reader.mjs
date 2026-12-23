@@ -330,6 +330,7 @@ function take(m, live = false) {
   // 17 Dec (his "Make all six"): the alert goes out at once; a photo, video, voice note or file follows with its details
   // (picture saved for Claude, transcript, file text) as a second note once they are ready.
   wake(rec);
+  selfNotify(rec, [author, authorAlt], body);
   if (MEDIA_TYPES.has(rec.type) && !rec.fromMe && keep.has(chat)) {
     // 17 Dec (his "find a way to reach the file, so it doesn't happen next time"): the message itself, with the key that
     // opens its file, is saved the moment it arrives, so the file can still be downloaded later if the first try fails.
@@ -339,6 +340,44 @@ function take(m, live = false) {
     const job = media(m, { ...rec }, key, body).then((full) => wake({ ...full, followUp: true }), (e) => { console.log('media failed: ' + e.message); wake({ ...rec, followUp: true, showFailed: 'could not download' }); if (SAVE_TYPES.includes(rec.type)) retryKeep(chat, rec.id, m, rec, body); }).finally(() => inMedia.delete(job));
     inMedia.add(job);
   }
+}
+// 23 Dec (his "כן, תפעיל" in the school-tracker channel): every live message from a teacher or school staff member in the
+// school chats is also sent, within seconds, to his own "message yourself" chat (never any other chat), with the sender,
+// group, time and text. Who counts as a teacher is the list in self-notify.json (set by Claude with the selfnotify op).
+// His self chat is never a school chat, so these notes are never read back (no loop).
+const SELF_FILE = (process.env.DB_FILE || '/home/wa/app.sqlite').replace(/[^/]+$/, '') + 'self-notify.json';
+const digits = (j) => String(j || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+function selfCfg() { try { return JSON.parse(readFileSync(SELF_FILE, 'utf8')); } catch { return { on: false, authors: [] }; } }
+function setSelfCfg(o) {
+  const c = selfCfg();
+  if (o.on != null) c.on = !!o.on;
+  if (Array.isArray(o.authors)) c.authors = [...new Set(o.authors.map(digits).filter(Boolean))];
+  writeFileSync(SELF_FILE, JSON.stringify(c));
+  return { on: c.on, authors: c.authors.length };
+}
+const selfSent = [];
+const ilClock = (ts) => new Date(ts * 1000).toLocaleTimeString('en-GB', { timeZone: 'Asia/Jerusalem', hour: '2-digit', minute: '2-digit' });
+const KIND_HE = { image: '📷 תמונה', video: '🎬 סרטון', audio: '🎤 הודעה קולית', document: '📄 קובץ', sticker: 'מדבקה', contact: '👤 איש קשר', location: '📍 מיקום', poll: '📊 סקר' };
+function selfText(rec) {
+  const head = `📚 הודעה ממורה (אוטומטי)\n*${rec.from || 'מורה'}* · ${rec.chatName || 'צ׳אט'} · ${ilClock(rec.ts)}${rec.edited ? ' · נערכה' : ''}`;
+  const what = [KIND_HE[rec.type] && rec.type !== 'text' ? KIND_HE[rec.type] + (rec.fileName ? ': ' + rec.fileName : '') : '', rec.text || ''].filter(Boolean).join('\n');
+  return head + '\n\n' + (what || '(בלי טקסט)').slice(0, 3000);
+}
+async function sendSelf(text) {
+  const me = myNumber();
+  if (!me || !curSock) throw new Error('not linked');
+  const now = Date.now();
+  while (selfSent.length && now - selfSent[0] > 3600_000) selfSent.shift();
+  if (selfSent.length >= 40) throw new Error('over 40 notes this hour');
+  selfSent.push(now);
+  await curSock.sendMessage(me + '@s.whatsapp.net', { text });
+}
+function selfNotify(rec, ids, body) {
+  if (!SERVER || MODE !== 'run' || rec.fromMe || !keep.has(rec.chat)) return;
+  const c = selfCfg();
+  if (!c.on || !ids.map(digits).some((d) => d && c.authors.includes(digits(d)))) return;
+  if (digits(rec.chat) === myNumber()) return; // never his own chat
+  sendSelf(selfText(rec)).catch((e) => console.log('[self-notify] ' + e.message));
 }
 let flushing = null;
 // 16 Dec (his "Yes" in the school-tracker channel): on the server, each new school message from someone else also goes to
@@ -840,7 +879,7 @@ function connect() {
       if (PAIRING && state.creds.registered && readRelink()) { rmSync(RELINK_FILE, { force: true }); postDone('<!-- school-wa v1 relink -->\nLinked again: the server is a new linked device on his phone and messages can arrive live.').catch(() => {}); }
       everOpen = true; isOpen = true; lastBeat = Date.now(); probeFails = 0; wdAttempt = 0;
       console.log('Connected');
-      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr, relink: (o) => relinkNow(o), status: async () => {
+      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr, relink: (o) => relinkNow(o), selfNotify: async (o) => { const r = setSelfCfg(o); if (o.test) { await sendSelf('🧪 בדיקה (אוטומטי): מכאן יגיעו אליך הודעות מהמורים בקבוצות בית הספר. אין צורך לענות.'); r.testSent = true; } return r; }, status: async () => {
         // 21 Dec: is this linked device still on his account's device list? (numbers only: device slots, never the phone number)
         let devices = null, thisDevice = null, devicesError = '';
         try {

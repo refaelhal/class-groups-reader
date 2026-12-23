@@ -469,6 +469,10 @@ async function run(o) {
     if (!hooks.relink) throw new Error('relink is not available');
     return hooks.relink({ phone: o.phone });
   }
+  if (o.op === 'selfnotify') { // 23 Dec (his yes): teacher messages also go to his own "message yourself" chat
+    if (!hooks.selfNotify) throw new Error('self notes are not available');
+    return { selfnotify: await hooks.selfNotify(o) };
+  }
   if (o.op === 'status') { // 21 Dec: counts only (never names or text): is WhatsApp delivering live, and why a school message is dropped
     if (!hooks.status) throw new Error('status is not available');
     const st = await hooks.status(); const ago = (t) => (t ? Math.round((st.now - t) / 1000) + 's ago' : 'never');

@@ -20,6 +20,7 @@ import { randomBytes, createHash } from 'node:crypto';
 import { wakeAdd, wakeHello, wakeHelloAgain, postDiscover } from './wake.mjs';
 import { isZombie, backoffMs, historyDecision, shouldRequestFullSync, buildFullHistorySyncRequest, PROBE_MS, PROBE_TIMEOUT_MS, SWEEP_MS, ANCHOR_FETCH_MIN_INTERVAL_MS, GAP_FILL_MIN_GAP_S } from './watchdog.mjs';
 import { startCal, handleOps, postDone } from './cal.mjs';
+import { vaultSecrets } from './vault.mjs';
 import { maybeMuseCal, museJid, maybeDiscover, extractTextDeep } from './muse-cal.mjs';
 import { startMuseWeb } from './muse-web.mjs';
 // 21 Dec (his "לעצור את Muse" in the school-tracker channel): Muse's calendar routes (public page + mailbox) are off.
@@ -352,8 +353,9 @@ function setSelfCfg(o) {
   const c = selfCfg();
   if (o.on != null) c.on = !!o.on;
   if (Array.isArray(o.authors)) c.authors = [...new Set(o.authors.map(digits).filter(Boolean))];
+  if (o.fire) c.fire = { on: !!o.fire.on, id: /^trig_[A-Za-z0-9]+$/.test(o.fire.id || '') ? o.fire.id : (c.fire?.id || '') };
   writeFileSync(SELF_FILE, JSON.stringify(c));
-  return { on: c.on, authors: c.authors.length };
+  return { on: c.on, authors: c.authors.length, fire: c.fire || null, token: !!(vaultSecrets().ROUTINE_FIRE_TOKEN || '').trim() };
 }
 const selfSent = [];
 const ilClock = (ts) => new Date(ts * 1000).toLocaleTimeString('en-GB', { timeZone: 'Asia/Jerusalem', hour: '2-digit', minute: '2-digit' });
@@ -372,10 +374,44 @@ async function sendSelf(text) {
   selfSent.push(now);
   await curSock.sendMessage(me + '@s.whatsapp.net', { text });
 }
+// 23 Dec 18:36 (his "the second a message is sent in one of the groups, update me here, right away"): each live
+// teacher/staff message also fires the channel's instant-alert routine over HTTP (Claude Code routine fire endpoint),
+// which posts to him in the app within seconds. Messages within 20 s go out as one fire (the routine allows 30 an hour).
+// The routine's id is in self-notify.json (fire.id); its token only in the locked vault (ROUTINE_FIRE_TOKEN).
+let fireQueue = [], fireTimer = null;
+const fireLog = [];
+async function fireNow(items) {
+  const c = selfCfg(), token = (vaultSecrets().ROUTINE_FIRE_TOKEN || '').trim();
+  if (!c.fire?.id || !token) throw new Error('no routine id or token');
+  const now = Date.now();
+  while (fireLog.length && now - fireLog[0] > 3600_000) fireLog.shift();
+  if (fireLog.length >= 28) throw new Error('hourly fire limit reached, left for the hourly check');
+  fireLog.push(now);
+  const text = items.map(selfText).join('\n\n———\n\n').slice(0, 60000);
+  const r = await fetch('https://api.anthropic.com/v1/claude_code/routines/' + encodeURIComponent(c.fire.id) + '/fire', {
+    method: 'POST', headers: { authorization: 'Bearer ' + token, 'anthropic-version': '2026-10-21', 'content-type': 'application/json' },
+    body: JSON.stringify({ text }), signal: AbortSignal.timeout(30_000) });
+  if (!r.ok) throw new Error('fire refused ' + r.status + ' ' + (await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 160));
+  return (await r.json().catch(() => ({}))).claude_code_session_id || 'ok';
+}
+function queueFire(rec) {
+  fireQueue.push(rec);
+  if (fireTimer) return;
+  fireTimer = setTimeout(() => {
+    const items = fireQueue; fireQueue = []; fireTimer = null;
+    fireNow(items).then((id) => console.log('[fire] ' + items.length + ' message(s) -> ' + id)).catch((e) => {
+      console.log('[fire] ' + e.message);
+      postDone('<!-- school-wa v1 alert -->\nThe instant alert for ' + items.length + ' teacher message(s) failed (' + e.message.slice(0, 200) + '). The hourly check will still catch them.').catch(() => {});
+    });
+  }, 20_000);
+  fireTimer.unref?.();
+}
 function selfNotify(rec, ids, body) {
   if (!SERVER || MODE !== 'run' || rec.fromMe || !keep.has(rec.chat)) return;
   const c = selfCfg();
-  if (!c.on || !ids.map(digits).some((d) => d && c.authors.includes(digits(d)))) return;
+  if (!ids.map(digits).some((d) => d && c.authors.includes(digits(d)))) return;
+  if (c.fire?.on) queueFire(rec);
+  if (!c.on) return;
   if (digits(rec.chat) === myNumber()) return; // never his own chat
   sendSelf(selfText(rec)).catch((e) => console.log('[self-notify] ' + e.message));
 }
@@ -879,7 +915,7 @@ function connect() {
       if (PAIRING && state.creds.registered && readRelink()) { rmSync(RELINK_FILE, { force: true }); postDone('<!-- school-wa v1 relink -->\nLinked again: the server is a new linked device on his phone and messages can arrive live.').catch(() => {}); }
       everOpen = true; isOpen = true; lastBeat = Date.now(); probeFails = 0; wdAttempt = 0;
       console.log('Connected');
-      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr, relink: (o) => relinkNow(o), selfNotify: async (o) => { const r = setSelfCfg(o); if (o.test) { await sendSelf('🧪 בדיקה (אוטומטי): מכאן יגיעו אליך הודעות מהמורים בקבוצות בית הספר. אין צורך לענות.'); r.testSent = true; } return r; }, status: async () => {
+      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr, relink: (o) => relinkNow(o), selfNotify: async (o) => { const r = setSelfCfg(o); if (o.fireTest) { r.fireTest = await fireNow([{ from: 'בדיקה', chatName: 'בדיקת התראה מיידית', ts: Math.floor(Date.now() / 1000), type: 'text', text: 'TEST: this is a test of the instant alert from the server. Post one short Hebrew line saying the instant alert works.' }]); } if (o.test) { await sendSelf('🧪 בדיקה (אוטומטי): מכאן יגיעו אליך הודעות מהמורים בקבוצות בית הספר. אין צורך לענות.'); r.testSent = true; } return r; }, status: async () => {
         // 21 Dec: is this linked device still on his account's device list? (numbers only: device slots, never the phone number)
         let devices = null, thisDevice = null, devicesError = '';
         try {

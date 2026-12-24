@@ -218,9 +218,13 @@ function myVote(m, upd) {
 const forwardedIds = new Set(); // chat:id already sent to Claude this run (catch-up dedupe)
 // 21 Dec (his "a message just came in the לשון group" but nothing arrived): counts only, read back with the
 // `status` op, so Claude can see whether WhatsApp delivers anything live and why a school message is dropped.
-const diag = { startedAt: Date.now(), upserts: 0, upsertMsgs: 0, byType: {}, schoolMsgs: 0, schoolLive: 0, schoolNoBody: 0, stubErrors: {}, lastUpsertAt: 0, lastNotifyAt: 0, deafAlerts: 0, lastSchoolAt: 0, lastSchoolLiveAt: 0, historyBatches: 0, historyMsgs: 0, lastHistoryAt: 0, opens: 0, closes: {}, lastOpenAt: 0, lastCloseAt: 0 };
+const diag = { startedAt: Date.now(), upserts: 0, upsertMsgs: 0, byType: {}, schoolMsgs: 0, schoolLive: 0, schoolNoBody: 0, stubErrors: {}, lastUpsertAt: 0, lastNotifyAt: 0, deafAlerts: 0, lastSchoolAt: 0, lastSchoolLiveAt: 0, historyBatches: 0, historyMsgs: 0, lastHistoryAt: 0, opens: 0, closes: {}, lastOpenAt: 0, lastCloseAt: 0, groupMsgs: 0, groupNoBody: 0, lastGroupAt: 0, dmMsgs: 0, lastDmAt: 0 };
 function diagSchool(m, live) {
   const chat = m?.key?.remoteJid;
+  // 24 Dec: counts (no content) of every group and DM message, to tell 'school groups are quiet' from
+  // 'WhatsApp stopped delivering group messages to this device' (sender keys) when school shows 0 for hours.
+  if (chat && chat.endsWith('@g.us')) { diag.groupMsgs++; diag.lastGroupAt = Date.now(); if (!m.message) diag.groupNoBody++; }
+  else if (chat && chat !== 'status@broadcast') { diag.dmMsgs++; diag.lastDmAt = Date.now(); }
   if (!chat || !keep.has(chat)) return;
   diag.schoolMsgs++; diag.lastSchoolAt = Date.now();
   if (live) { diag.schoolLive++; diag.lastSchoolLiveAt = Date.now(); }

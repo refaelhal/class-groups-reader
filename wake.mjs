@@ -10,6 +10,10 @@ import { totalmem, freemem, arch, cpus } from 'node:os';
 
 const REPO = process.env.WAKE_REPO || 'refaelhal/school-tracker';
 const PR = Number(process.env.WAKE_PR || 293);
+// 24 Dec: since the Claude GitHub App got access to the repo (his 13:43), every comment the server posts on #293 wakes the
+// watcher thread at once. So only teacher/staff messages (and alerts) go to #293; students' messages and his own go to
+// issue #302, which wakes nobody and is read by the hourly check. Saves wakes (his "without using more tokens").
+const QUIET = Number(process.env.WAKE_QUIET_ISSUE || 302);
 const MAX_BODY = 60_000; // GitHub's comment limit is 65,536 characters
 
 const queue = [];
@@ -46,24 +50,28 @@ async function send() {
   const token = (vaultSecrets().WAKE_GH_TOKEN || '').trim();
   if (!token) { if (!warnedNoKey) { console.log('[wake] no WAKE_GH_TOKEN in the vault yet; not sent'); warnedNoKey = true; } queue.splice(0, Math.max(0, queue.length - 50)); return; }
   sending = true;
-  const batch = queue.splice(0, queue.length);
+  const all = queue.splice(0, queue.length);
+  const loud = all.filter((r) => r._teacher), quiet = all.filter((r) => !r._teacher);
+  for (const [batch, target] of [[loud, PR], [quiet, QUIET]]) if (batch.length) await post(batch, target, token);
+  sending = false;
+  if (queue.length) timer = setTimeout(send, 1000);
+}
+async function post(batch, target, token) {
   let body = '<!-- school-wa v1 -->\n' + batch.map(line).join('\n\n---\n\n');
   if (body.length > MAX_BODY) body = body.slice(0, MAX_BODY) + '\n\n(cut: too long; the full messages are saved)';
   for (let i = 0; i < 4; i++) {
     try {
-      const r = await fetch(`https://api.github.com/repos/${REPO}/issues/${PR}/comments`, {
+      const r = await fetch(`https://api.github.com/repos/${REPO}/issues/${target}/comments`, {
         method: 'POST',
         headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'user-agent': 'wa-reader', 'content-type': 'application/json' },
         body: JSON.stringify({ body }), signal: AbortSignal.timeout(20_000),
       });
-      if (r.ok) { console.log(`[wake] sent ${batch.length} message(s)`); break; }
+      if (r.ok) { console.log(`[wake] sent ${batch.length} message(s) to #${target}`); break; }
       console.log(`[wake] GitHub answered ${r.status}`);
       if (r.status === 401 || r.status === 404 || r.status === 422) break; // key or PR wrong: retrying won't help
     } catch (e) { console.log('[wake] ' + e.message); }
     await new Promise((ok) => setTimeout(ok, 2000 * 2 ** i));
   }
-  sending = false;
-  if (queue.length) timer = setTimeout(send, 1000);
 }
 
 /** Queue one new school message for Claude. Sent ~3 s later, together with any others that arrive meanwhile. */

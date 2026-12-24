@@ -469,6 +469,7 @@ async function run(o) {
     if (!hooks.relink) throw new Error('relink is not available');
     return hooks.relink({ phone: o.phone });
   }
+  if (o.op === 'wakeme') return { wake: await wakeNow('test-' + String(o.tag || 'op')) }; // 24 Dec: test the bot-comment wake
   if (o.op === 'selfnotify') { // 23 Dec (his yes): teacher messages also go to his own "message yourself" chat
     if (!hooks.selfNotify) throw new Error('self notes are not available');
     return { selfnotify: await hooks.selfNotify(o) };
@@ -633,7 +634,43 @@ let token = '', etag = '', lastId = 0, since = '';
 const gh = (path, init = {}) => fetch('https://api.github.com/repos/' + REPO + path, { ...init, headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'user-agent': 'wa-reader', 'content-type': 'application/json', ...(init.headers || {}) }, signal: AbortSignal.timeout(20_000) });
 async function answer(text) { await gh(`/issues/${PR}/comments`, { method: 'POST', body: JSON.stringify({ body: OUT + '\n' + text }) }).catch((e) => console.log('[cal] answer post failed: ' + e.message)); }
 /** Post a school-cal-done diagnostic (e.g. a rejected muse-mail request) so Muse can see it on PR #293. */
-export async function postDone(text) { refreshAuth(); await answer(text); }
+export async function postDone(text) {
+  refreshAuth(); await answer(text);
+  // 24 Dec: the server's own alerts (silence, crash, unlinked, pairing code) also wake the watcher thread at once
+  if (/^<!-- school-wa v1 (alert|pairing|relink) -->/.test(text)) await wakeNow('alert').catch((e) => console.log('[wake] ' + e.message));
+}
+// 24 Dec (his "a teacher sends a message, it wakes you at once, you do it and tell me"): comments written under his own
+// account never wake the Claude thread that watches PR #293, but a comment by github-actions[bot] does (about 2 s after
+// it is posted). So for each new teacher/staff message (and for each alert) the server starts the repo's
+// wake-thread.yml workflow, which posts one bot comment carrying only a short tag, never message text.
+// Each run costs about a minute of the repo's free Actions minutes, so messages within 15 s share one wake, and at most
+// 40 wakes an hour go out; a refused start is retried 3 times, then reported (the hourly check still catches it).
+const WAKE_WORKFLOW = process.env.WAKE_WORKFLOW || 'wake-thread.yml', WAKE_REF = process.env.WAKE_WORKFLOW_REF || 'wip/app';
+const wakeLog = [];
+let wakeTags = [], wakeTimer = null;
+export async function wakeNow(tag, tries = 0) {
+  refreshAuth();
+  if (!token) throw new Error('no GitHub key on the server');
+  const now = Date.now();
+  while (wakeLog.length && now - wakeLog[0] > 3600_000) wakeLog.shift();
+  if (wakeLog.length >= 40) throw new Error('40 wakes this hour, left for the hourly check');
+  const ref = String(tag || 'wake').replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 60) || 'wake';
+  const r = await gh('/actions/workflows/' + WAKE_WORKFLOW + '/dispatches', { method: 'POST', body: JSON.stringify({ ref: WAKE_REF, inputs: { pr: String(PR), kind: 'comment', ref } }) }).catch((e) => ({ ok: false, status: 0, text: async () => e.message }));
+  if (r.ok) { wakeLog.push(now); console.log('[wake] started (' + ref + ')'); return { started: true, ref }; }
+  const why = r.status + ' ' + (await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 160);
+  if (tries < 3) { await new Promise((ok) => setTimeout(ok, 30_000 * (tries + 1))); return wakeNow(tag, tries + 1); }
+  await answer('<!-- school-wa v1 alert -->\nThe instant wake for the watcher thread could not start (' + why + '). The hourly check will still catch the message.');
+  throw new Error('wake refused ' + why);
+}
+export function queueWake(tag) {
+  wakeTags.push(tag);
+  if (wakeTimer) return;
+  wakeTimer = setTimeout(() => {
+    const tags = wakeTags; wakeTags = []; wakeTimer = null;
+    wakeNow(tags.length + 'x-' + tags[0]).catch((e) => console.log('[wake] ' + e.message));
+  }, 15_000);
+  wakeTimer.unref?.();
+}
 const save = () => writeFileSync(STATE, JSON.stringify({ lastId, since }));
 
 function refreshAuth() {

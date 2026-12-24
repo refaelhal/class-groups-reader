@@ -19,7 +19,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, createHash } from 'node:crypto';
 import { wakeAdd, wakeHello, wakeHelloAgain, postDiscover } from './wake.mjs';
 import { isZombie, backoffMs, historyDecision, shouldRequestFullSync, buildFullHistorySyncRequest, PROBE_MS, PROBE_TIMEOUT_MS, SWEEP_MS, ANCHOR_FETCH_MIN_INTERVAL_MS, GAP_FILL_MIN_GAP_S } from './watchdog.mjs';
-import { startCal, handleOps, postDone, queueWake } from './cal.mjs';
+import { startCal, handleOps, postDone } from './cal.mjs';
 import { vaultSecrets } from './vault.mjs';
 import { maybeMuseCal, museJid, maybeDiscover, extractTextDeep } from './muse-cal.mjs';
 import { startMuseWeb } from './muse-web.mjs';
@@ -342,7 +342,7 @@ function take(m, live = false) {
     if (SAVE_TYPES.includes(rec.type)) keepMsg(chat, rec.id, m, { name: rec.fileName || '', mime: body.mimetype || '', from: rec.from || '', ts: rec.ts });
     // a file over 40 MB is not downloaded (the 1 GB server); Claude still gets the alert with its name
     if (Number(body.fileLength || 0) > 40_000_000) { wake({ ...rec, followUp: true, showFailed: 'too big to download' }); return; }
-    const job = media(m, { ...rec }, key, body).then((full) => { wake({ ...full, followUp: true }); if (full._teacher && Date.now() / 1000 - Number(rec.ts || 0) > 90) queueWake('d'); }, (e) => { console.log('media failed: ' + e.message); wake({ ...rec, followUp: true, showFailed: 'could not download' }); if (SAVE_TYPES.includes(rec.type)) retryKeep(chat, rec.id, m, rec, body); }).finally(() => inMedia.delete(job));
+    const job = media(m, { ...rec }, key, body).then((full) => { wake({ ...full, followUp: true });}, (e) => { console.log('media failed: ' + e.message); wake({ ...rec, followUp: true, showFailed: 'could not download' }); if (SAVE_TYPES.includes(rec.type)) retryKeep(chat, rec.id, m, rec, body); }).finally(() => inMedia.delete(job));
     inMedia.add(job);
   }
 }
@@ -415,7 +415,6 @@ function selfNotify(rec, ids, body) {
   const c = selfCfg();
   if (!ids.map(digits).some((d) => d && c.authors.includes(digits(d)))) return;
   rec._teacher = true;
-  queueWake('t'); // 24 Dec: wake the watcher thread (bot comment on #293) for every teacher/staff message
   if (c.fire?.on) queueFire(rec);
   if (!c.on) return;
   if (digits(rec.chat) === myNumber()) return; // never his own chat

@@ -885,12 +885,28 @@ if (SERVER && MODE === 'run') setInterval(() => {
 // school groups were lost; re-linking fixed it (as on 20 Dec). He is in many busy groups, so 2 hours with no live
 // group message between 08:00 and 22:00 Israel time means group delivery stopped: tell Claude on PR #293 (at most
 // every 4 hours) so he is asked to re-link the same day, and reconnect once in case that is enough.
+// Groups are expected to be quiet at night (22:00-08:00), from Friday or a holiday eve at 13:00 until the
+// day after ends (18:30 Nov-Mar, 20:30 Apr-Oct), so the 2 hours are counted only outside those times. After
+// Shabbat or a holiday the check runs until midnight, so a stop found then is reported the same night.
+const YOM_TOV = { Tishri: [1, 2, 10, 15, 22], Nisan: [15, 21], Sivan: [6] };
+const hebDay = new Intl.DateTimeFormat('en-u-ca-hebrew', { timeZone: 'Asia/Jerusalem', month: 'long', day: 'numeric' });
+function isYomTov(d) { const p = Object.fromEntries(hebDay.formatToParts(d).map((x) => [x.type, x.value])); return (YOM_TOV[p.month] || []).includes(Number(p.day)); }
+function groupsQuietTime(now) {
+  const il = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Jerusalem' }));
+  const mins = il.getHours() * 60 + il.getMinutes();
+  const holyToday = il.getDay() === 6 || isYomTov(now);
+  const holyTomorrow = il.getDay() === 5 || isYomTov(new Date(now.getTime() + 86400_000));
+  const endMins = [3, 4, 5, 6, 7, 8, 9].includes(il.getMonth()) ? 20 * 60 + 30 : 18 * 60 + 30;
+  if (holyToday) return holyTomorrow || mins < endMins; // once it ends, checked until midnight
+  if (mins < 8 * 60) return true;
+  if (holyTomorrow && mins >= 13 * 60) return true;
+  return mins >= 22 * 60;
+}
 const GROUP_SILENCE_MS = 2 * 60 * 60_000;
 let lastGroupAlert = 0, groupFrom = Date.now();
 if (SERVER && MODE === 'run') setInterval(() => {
   if (!isOpen || !curSock || PAIRING) return;
-  const h = Number(new Date().toLocaleString('en-US', { timeZone: 'Asia/Jerusalem', hour: 'numeric', hour12: false })) % 24;
-  if (h < 8 || h >= 22) { groupFrom = Date.now(); return; } // count only daytime hours
+  if (groupsQuietTime(new Date())) { groupFrom = Date.now(); return; } // nights, Shabbat and holidays: groups are quiet
   const since = Math.max(diag.lastGroupLiveAt, groupFrom);
   if (Date.now() - since < GROUP_SILENCE_MS) return;
   if (Date.now() - lastGroupAlert > 4 * 60 * 60_000) {

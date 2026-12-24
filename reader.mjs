@@ -218,12 +218,12 @@ function myVote(m, upd) {
 const forwardedIds = new Set(); // chat:id already sent to Claude this run (catch-up dedupe)
 // 21 Dec (his "a message just came in the לשון group" but nothing arrived): counts only, read back with the
 // `status` op, so Claude can see whether WhatsApp delivers anything live and why a school message is dropped.
-const diag = { startedAt: Date.now(), upserts: 0, upsertMsgs: 0, byType: {}, schoolMsgs: 0, schoolLive: 0, schoolNoBody: 0, stubErrors: {}, lastUpsertAt: 0, lastNotifyAt: 0, deafAlerts: 0, lastSchoolAt: 0, lastSchoolLiveAt: 0, historyBatches: 0, historyMsgs: 0, lastHistoryAt: 0, opens: 0, closes: {}, lastOpenAt: 0, lastCloseAt: 0, groupMsgs: 0, groupNoBody: 0, lastGroupAt: 0, dmMsgs: 0, lastDmAt: 0 };
+const diag = { startedAt: Date.now(), upserts: 0, upsertMsgs: 0, byType: {}, schoolMsgs: 0, schoolLive: 0, schoolNoBody: 0, stubErrors: {}, lastUpsertAt: 0, lastNotifyAt: 0, deafAlerts: 0, lastSchoolAt: 0, lastSchoolLiveAt: 0, historyBatches: 0, historyMsgs: 0, lastHistoryAt: 0, opens: 0, closes: {}, lastOpenAt: 0, lastCloseAt: 0, groupMsgs: 0, groupNoBody: 0, lastGroupAt: 0, lastGroupLiveAt: 0, dmMsgs: 0, lastDmAt: 0, groupSilenceAlerts: 0 };
 function diagSchool(m, live) {
   const chat = m?.key?.remoteJid;
   // 24 Dec: counts (no content) of every group and DM message, to tell 'school groups are quiet' from
   // 'WhatsApp stopped delivering group messages to this device' (sender keys) when school shows 0 for hours.
-  if (chat && chat.endsWith('@g.us')) { diag.groupMsgs++; diag.lastGroupAt = Date.now(); if (!m.message) diag.groupNoBody++; }
+  if (chat && chat.endsWith('@g.us')) { diag.groupMsgs++; diag.lastGroupAt = Date.now(); if (live) diag.lastGroupLiveAt = Date.now(); if (!m.message) diag.groupNoBody++; }
   else if (chat && chat !== 'status@broadcast') { diag.dmMsgs++; diag.lastDmAt = Date.now(); }
   if (!chat || !keep.has(chat)) return;
   diag.schoolMsgs++; diag.lastSchoolAt = Date.now();
@@ -879,6 +879,26 @@ if (SERVER && MODE === 'run') setInterval(() => {
   }
   deafFrom = Date.now(); // count the next 2 hours from now
   forceReconnect('no live message for 2 hours');
+}, 10 * 60_000).unref();
+// 24 Dec: the groups-only stop. From 23 Dec 18:06 WhatsApp sent this device no group message at all (not even
+// unreadable ones) while private messages kept arriving, so the 2-hour check above never fired and 14 hours of
+// school groups were lost; re-linking fixed it (as on 20 Dec). He is in many busy groups, so 2 hours with no live
+// group message between 08:00 and 22:00 Israel time means group delivery stopped: tell Claude on PR #293 (at most
+// every 4 hours) so he is asked to re-link the same day, and reconnect once in case that is enough.
+const GROUP_SILENCE_MS = 2 * 60 * 60_000;
+let lastGroupAlert = 0, groupFrom = Date.now();
+if (SERVER && MODE === 'run') setInterval(() => {
+  if (!isOpen || !curSock || PAIRING) return;
+  const h = Number(new Date().toLocaleString('en-US', { timeZone: 'Asia/Jerusalem', hour: 'numeric', hour12: false })) % 24;
+  if (h < 8 || h >= 22) { groupFrom = Date.now(); return; } // count only daytime hours
+  const since = Math.max(diag.lastGroupLiveAt, groupFrom);
+  if (Date.now() - since < GROUP_SILENCE_MS) return;
+  if (Date.now() - lastGroupAlert > 4 * 60 * 60_000) {
+    lastGroupAlert = Date.now(); diag.groupSilenceAlerts++;
+    postDone('<!-- school-wa v1 alert -->\nGroups stopped: no live group message has reached the server for ' + Math.round((Date.now() - since) / 60000) + ' minutes, while it is connected' + (diag.lastDmAt > since ? ' and private messages still arrive' : '') + '. School group messages are not arriving. This was fixed by re-linking on 20 and 24 Dec: ask him to log out "Google Chrome (macOS)" in Linked devices, then pass him the pairing code posted here.').catch(() => {});
+  }
+  groupFrom = Date.now();
+  forceReconnect('no live group message for 2 hours');
 }, 10 * 60_000).unref();
 function connect() {
   const gen = (connect.gen = (connect.gen || 0) + 1);

@@ -9,6 +9,7 @@ import { readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { vaultSecrets, vaultAdd } from './vault.mjs';
+import { track, outboxAdd, ack, pending, outboxCount } from './ledger.mjs';
 
 const REPO = process.env.WAKE_REPO || 'refaelhal/school-tracker';
 const PR = Number(process.env.WAKE_PR || 293);
@@ -469,6 +470,9 @@ async function run(o) {
     if (!hooks.relink) throw new Error('relink is not available');
     return hooks.relink({ phone: o.phone });
   }
+  if (o.op === 'ack') return ack(o.upTo); // 27 Dec: the watcher handled every #293 comment up to this id
+  if (o.op === 'pending') return { pending: pending(), outbox: outboxCount() };
+  if (o.op === 'log') return { log: hooks.log ? hooks.log(o) : [] }; // 27 Dec: the reader's own recent log lines (never message text)
   if (o.op === 'wakeme') return { wake: await wakeNow('test-' + String(o.tag || 'op')) }; // 24 Dec: test the bot-comment wake
   if (o.op === 'selfnotify') { // 23 Dec (his yes): teacher messages also go to his own "message yourself" chat
     if (!hooks.selfNotify) throw new Error('self notes are not available');
@@ -477,7 +481,7 @@ async function run(o) {
   if (o.op === 'status') { // 21 Dec: counts only (never names or text): is WhatsApp delivering live, and why a school message is dropped
     if (!hooks.status) throw new Error('status is not available');
     const st = await hooks.status(); const ago = (t) => (t ? Math.round((st.now - t) / 1000) + 's ago' : 'never');
-    return { status: { ...st, lastUpsert: ago(st.lastUpsertAt), lastSchool: ago(st.lastSchoolAt), lastSchoolLive: ago(st.lastSchoolLiveAt), lastHistory: ago(st.lastHistoryAt), lastGroup: ago(st.lastGroupAt), lastGroupLive: ago(st.lastGroupLiveAt), lastDm: ago(st.lastDmAt), lastOpen: ago(st.lastOpenAt), lastClose: ago(st.lastCloseAt), lastBeatAgo: ago(st.lastBeat), up: ago(st.startedAt) } };
+    return { status: { ...st, unanswered: pending(), outbox: outboxCount(), lastUpsert: ago(st.lastUpsertAt), lastSchool: ago(st.lastSchoolAt), lastSchoolLive: ago(st.lastSchoolLiveAt), lastHistory: ago(st.lastHistoryAt), lastGroup: ago(st.lastGroupAt), lastGroupLive: ago(st.lastGroupLiveAt), lastDm: ago(st.lastDmAt), lastOpen: ago(st.lastOpenAt), lastClose: ago(st.lastCloseAt), lastBeatAgo: ago(st.lastBeat), up: ago(st.startedAt) } };
   }
   if (o.op === 'file') { // the full text of one school file (read-only)
     const { chat, id } = msgRef(o.msg);
@@ -632,7 +636,22 @@ async function autoSweep() {
 // ---------- the pull request inbox ----------
 let token = '', etag = '', lastId = 0, since = '';
 const gh = (path, init = {}) => fetch('https://api.github.com/repos/' + REPO + path, { ...init, headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'user-agent': 'wa-reader', 'content-type': 'application/json', ...(init.headers || {}) }, signal: AbortSignal.timeout(20_000) });
-async function answer(text) { await gh(`/issues/${PR}/comments`, { method: 'POST', body: JSON.stringify({ body: OUT + '\n' + text }) }).catch((e) => console.log('[cal] answer post failed: ' + e.message)); }
+// 27 Dec: an alert, pairing code or relink note waits on the unanswered list until the watcher acks it; any answer
+// GitHub does not take is kept in the outbox and sent later instead of being lost (ledger.mjs).
+const ALERT = /<!-- school-wa v1 (alert|pairing|relink) -->/;
+async function answer(text) {
+  const body = OUT + '\n' + text, kind = ALERT.test(text) ? 'alert' : '';
+  for (let i = 0; i < 3; i++) {
+    try {
+      const r = await gh(`/issues/${PR}/comments`, { method: 'POST', body: JSON.stringify({ body }) });
+      if (r.ok) { if (kind) track((await r.json()).id, kind); return; }
+      console.log('[cal] answer: GitHub answered ' + r.status);
+      if (r.status === 401 || r.status === 404) break;
+    } catch (e) { console.log('[cal] answer post failed: ' + e.message); }
+    await new Promise((ok) => setTimeout(ok, 2000 * 2 ** i));
+  }
+  outboxAdd(PR, body, kind);
+}
 /** Post a school-cal-done diagnostic (e.g. a rejected muse-mail request) so Muse can see it on PR #293. */
 export async function postDone(text) { refreshAuth(); await answer(text); } // alerts also wake the thread (wake-on-comment.yml)
 // 24 Dec (his "a teacher sends a message, it wakes you at once, you do it and tell me"): comments written under his own

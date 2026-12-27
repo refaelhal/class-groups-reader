@@ -4,6 +4,7 @@
 // Claude in the channel in ~3 s; Claude judges it and alerts him. A burst (several messages in a few seconds) goes as
 // one comment. Only names of secrets are ever logged, never values. No key yet = nothing is sent (logged once).
 import { vaultSecrets, vaultPublicKey } from './vault.mjs';
+import { track, outboxAdd } from './ledger.mjs';
 import { statfsSync, statSync, readdirSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { totalmem, freemem, arch, cpus } from 'node:os';
@@ -66,12 +67,19 @@ async function post(batch, target, token) {
         headers: { authorization: 'Bearer ' + token, accept: 'application/vnd.github+json', 'user-agent': 'wa-reader', 'content-type': 'application/json' },
         body: JSON.stringify({ body }), signal: AbortSignal.timeout(20_000),
       });
-      if (r.ok) { console.log(`[wake] sent ${batch.length} message(s) to #${target}`); break; }
+      if (r.ok) {
+        console.log(`[wake] sent ${batch.length} message(s) to #${target}`);
+        // 27 Dec: a teacher/staff message waits on the server's unanswered list until the watcher acks it (ledger.mjs)
+        if (target === PR) { try { track((await r.json()).id, 'msg'); } catch (e) { console.log('[wake] track: ' + e.message); } }
+        return;
+      }
       console.log(`[wake] GitHub answered ${r.status}`);
-      if (r.status === 401 || r.status === 404 || r.status === 422) break; // key or PR wrong: retrying won't help
+      if (r.status === 401 || r.status === 404) break; // key or PR wrong: retrying now won't help, the outbox tries later
     } catch (e) { console.log('[wake] ' + e.message); }
     await new Promise((ok) => setTimeout(ok, 2000 * 2 ** i));
   }
+  // 27 Dec: never dropped any more. Kept on disk and sent again every 2-5 minutes until GitHub takes it.
+  outboxAdd(target, body, target === PR ? 'msg' : '');
 }
 
 /** Queue one new school message for Claude. Sent ~3 s later, together with any others that arrive meanwhile. */

@@ -39,6 +39,31 @@ jobs:
       SHA: ${{ github.event.pull_request.head.sha }}
       REPO: ${{ github.repository }}
     steps:
+      # 27 Dec (his "make sure it never breaks again"): the Oracle server takes main by itself within 10 minutes, and a
+      # syntax or import error in reader.mjs stops the reader AND its crash alert, silently. So a PR merges only if every
+      # file parses, every local import resolves, and the tests pass (muse-* tests are skipped: Muse is off since 21 Dec).
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check before merging (parse, imports, tests)
+        run: |
+          npm ci --no-audit --no-fund
+          for f in *.mjs; do node --check "$f"; done
+          WA_DIR=$(mktemp -d) node --input-type=module -e "
+            import { readFileSync, readdirSync } from 'node:fs';
+            let bad = 0;
+            for (const f of readdirSync('.').filter((x) => x.endsWith('.mjs') && !x.endsWith('.test.mjs') && x !== 'reader.mjs')) await import('./' + f);
+            for (const f of readdirSync('.').filter((x) => x.endsWith('.mjs'))) {
+              for (const m of readFileSync(f, 'utf8').matchAll(/import \\{([^}]+)\\} from '\\.\\/([^']+)'/g)) {
+                const mod = await import('./' + m[2]);
+                for (const n of m[1].split(',').map((s) => s.trim().split(' as ')[0]).filter(Boolean)) if (!(n in mod)) { console.log('missing export', n, 'in', m[2], 'used by', f); bad++; }
+              }
+            }
+            process.exit(bad ? 1 : 0);"
+          WA_DIR=$(mktemp -d) node --test $(ls *.test.mjs | grep -v '^muse-')
       - name: Merge (squash)
         id: m
         run: |

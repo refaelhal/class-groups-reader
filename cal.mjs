@@ -473,7 +473,12 @@ async function run(o) {
   if (o.op === 'ack') return ack(o.upTo); // 27 Dec: the watcher handled every #293 comment up to this id
   if (o.op === 'pending') return { pending: pending(), outbox: outboxCount() };
   if (o.op === 'log') return { log: hooks.log ? hooks.log(o) : [] }; // 27 Dec: the reader's own recent log lines (never message text)
-  if (o.op === 'wakeme') return { wake: await wakeNow('test-' + String(o.tag || 'op')) }; // 24 Dec: test the bot-comment wake
+  if (o.op === 'wakeme') { // 24 Dec: test the wake. 27 Dec: delayMin [n, ...] posts the same test comment n minutes later (max 120)
+    const later = [].concat(o.delayMin || []).map(Number).filter((n) => n > 0 && n <= 120).slice(0, 5);
+    for (const n of later) setTimeout(() => wakeNow('test-' + String(o.tag || 'op') + '-after-' + n + 'm').catch((e) => console.log('[wake] ' + e.message)), n * 60_000).unref?.();
+    if (later.length) return { scheduled: later };
+    return { wake: await wakeNow('test-' + String(o.tag || 'op')) };
+  }
   if (o.op === 'selfnotify') { // 23 Dec (his yes): teacher messages also go to his own "message yourself" chat
     if (!hooks.selfNotify) throw new Error('self notes are not available');
     return { selfnotify: await hooks.selfNotify(o) };

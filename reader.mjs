@@ -363,7 +363,8 @@ function take(m, live = false) {
     noteSeen(chat, m.key.id);
     // A live message long after the previous one in this chat may hide missed messages before it:
     // ask his phone for the 50 messages before this real one; wasMissed() forwards only the unseen.
-    if (prevTs && rec.ts - prevTs > GAP_FILL_MIN_GAP_S) gapFill(chat, m.key, rec.ts);
+    // 27 Dec: also for the first live message of a newly added chat, so what was sent there before it is fetched too
+    if (!prevTs || rec.ts - prevTs > GAP_FILL_MIN_GAP_S) gapFill(chat, m.key, rec.ts);
   }
   // 17 Dec (his "Make all six"): the alert goes out at once; a photo, video, voice note or file follows with its details
   // (picture saved for Claude, transcript, file text) as a second note once they are ready.
@@ -989,7 +990,15 @@ function connect() {
       if (PAIRING && state.creds.registered && readRelink()) { rmSync(RELINK_FILE, { force: true }); postDone('<!-- school-wa v1 relink -->\nLinked again: the server is a new linked device on his phone and messages can arrive live.').catch(() => {}); }
       everOpen = true; isOpen = true; lastBeat = Date.now(); probeFails = 0; wdAttempt = 0;
       console.log('Connected');
-      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startLedger({ token: () => (vaultSecrets().WAKE_GH_TOKEN || '').trim(), quiet: (d) => groupsQuietTime(d), beat: () => ({ connected: isOpen, lastGroupLiveMin: diag.lastGroupLiveAt ? Math.round((Date.now() - diag.lastGroupLiveAt) / 60000) : null, lastLiveMin: diag.lastNotifyAt ? Math.round((Date.now() - diag.lastNotifyAt) / 60000) : null }) }); startCal({ log: (o) => readLog(o), getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr, relink: (o) => relinkNow(o), selfNotify: async (o) => { const r = setSelfCfg(o); if (o.fireTest) { r.fireTest = await fireNow([{ from: 'בדיקה', chatName: 'בדיקת התראה מיידית', ts: Math.floor(Date.now() / 1000), type: 'text', text: 'TEST: this is a test of the instant alert from the server. Post one short Hebrew line saying the instant alert works.' }]); } if (o.test) { await sendSelf('🧪 בדיקה (אוטומטי): מכאן יגיעו אליך הודעות מהמורים בקבוצות בית הספר. אין צורך לענות.'); r.testSent = true; } return r; }, status: async () => {
+      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startLedger({ token: () => (vaultSecrets().WAKE_GH_TOKEN || '').trim(), quiet: (d) => groupsQuietTime(d), beat: () => ({ connected: isOpen, lastGroupLiveMin: diag.lastGroupLiveAt ? Math.round((Date.now() - diag.lastGroupLiveAt) / 60000) : null, lastLiveMin: diag.lastNotifyAt ? Math.round((Date.now() - diag.lastNotifyAt) / 60000) : null }) }); startCal({ log: (o) => readLog(o), allGroups: () => Object.entries(withLists()).filter(([j, c]) => c.kind === 'group').map(([jid, c]) => ({ jid, name: c.name || '', size: c.size || 0, lists: c.lists, kept: keep.has(jid) })).sort((a, b) => (b.kept - a.kept) || a.name.localeCompare(b.name)), keepAdd: async (jid) => {
+        // 27 Dec: a group he names is added to the watched list (saved where the 10-minute reload reads it, so it stays)
+        if (!/@g\.us$/.test(String(jid)) || !groups[jid]) throw new Error('not one of his groups: ' + jid);
+        const cur = { keep: [...keep], skip: [...skip].filter((j) => j !== jid) };
+        if (!cur.keep.includes(jid)) cur.keep.push(jid);
+        await put([{ k: 'school', v: seal(cur) }]);
+        setSchool(cur);
+        return { added: jid, name: groups[jid].name || '', watched: cur.keep.length };
+      }, getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr, relink: (o) => relinkNow(o), selfNotify: async (o) => { const r = setSelfCfg(o); if (o.fireTest) { r.fireTest = await fireNow([{ from: 'בדיקה', chatName: 'בדיקת התראה מיידית', ts: Math.floor(Date.now() / 1000), type: 'text', text: 'TEST: this is a test of the instant alert from the server. Post one short Hebrew line saying the instant alert works.' }]); } if (o.test) { await sendSelf('🧪 בדיקה (אוטומטי): מכאן יגיעו אליך הודעות מהמורים בקבוצות בית הספר. אין צורך לענות.'); r.testSent = true; } return r; }, status: async () => {
         // 21 Dec: is this linked device still on his account's device list? (numbers only: device slots, never the phone number)
         let devices = null, thisDevice = null, devicesError = '';
         try {

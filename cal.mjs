@@ -471,6 +471,8 @@ async function run(o) {
     return hooks.relink({ phone: o.phone });
   }
   if (o.op === 'ack') return ack(o.upTo); // 27 Dec: the watcher handled every #293 comment up to this id
+  if (o.op === 'allchats') return { groups: hooks.allGroups ? hooks.allGroups() : [] }; // 27 Dec: every group of his, names only (no messages)
+  if (o.op === 'keepadd') { if (!hooks.keepAdd) throw new Error('not available'); return await hooks.keepAdd(o.jid); } // only a group he named
   if (o.op === 'pending') return { pending: pending(), outbox: outboxCount() };
   if (o.op === 'log') return { log: hooks.log ? hooks.log(o) : [] }; // 27 Dec: the reader's own recent log lines (never message text)
   if (o.op === 'wakeme') { // 24 Dec: test the wake. 27 Dec: delayMin [n, ...] posts the same test comment n minutes later (max 120)

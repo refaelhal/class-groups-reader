@@ -21,6 +21,8 @@ import { wakeAdd, wakeHello, wakeHelloAgain, postDiscover } from './wake.mjs';
 import { isZombie, backoffMs, historyDecision, shouldRequestFullSync, buildFullHistorySyncRequest, PROBE_MS, PROBE_TIMEOUT_MS, SWEEP_MS, ANCHOR_FETCH_MIN_INTERVAL_MS, GAP_FILL_MIN_GAP_S } from './watchdog.mjs';
 import { startCal, handleOps, postDone } from './cal.mjs';
 import { vaultSecrets } from './vault.mjs';
+import { startLedger } from './ledger.mjs';
+import { appendFileSync } from 'node:fs';
 import { maybeMuseCal, museJid, maybeDiscover, extractTextDeep } from './muse-cal.mjs';
 import { startMuseWeb } from './muse-web.mjs';
 // 21 Dec (his "לעצור את Muse" in the school-tracker channel): Muse's calendar routes (public page + mailbox) are off.
@@ -41,6 +43,26 @@ const SERVER = !!process.env.WA_DIR;
 // (memory doesn't), so in server mode keep the CPU busy ~8 min every hour at the lowest priority (p95 CPU > 20%).
 // The reader itself is never slowed: the busy loop runs niced in a child and is killed with the reader.
 const SUPERVISOR = SERVER && MODE === 'run' && !process.env.READER_CHILD;
+const EVENTS = DIR + '/events.log';
+let logLines = 0;
+function keepLog(text, pre = '') {
+  if (!SERVER) return;
+  try {
+    const at = new Date().toISOString().slice(0, 19) + 'Z ';
+    const lines = String(text).split('\n').filter((l) => l.trim() && !/ExperimentalWarning|trace-warnings/.test(l)).map((l) => at + pre + l.slice(0, 400));
+    if (!lines.length) return;
+    appendFileSync(EVENTS, lines.join('\n') + '\n');
+    if ((logLines += lines.length) > 500) { logLines = 0; const all = readFileSync(EVENTS, 'utf8').split('\n'); if (all.length > 4000) writeFileSync(EVENTS, all.slice(-3000).join('\n')); }
+  } catch {}
+}
+function readLog(o = {}) {
+  try {
+    let all = readFileSync(EVENTS, 'utf8').split('\n').filter(Boolean);
+    if (o.grep) { const re = new RegExp(String(o.grep), 'i'); all = all.filter((l) => re.test(l)); }
+    if (o.since) all = all.filter((l) => l.slice(0, 20) >= String(o.since));
+    return all.slice(-Math.min(Number(o.n) || 200, 1000));
+  } catch (e) { return ['(no log yet: ' + e.message + ')']; }
+}
 if (SUPERVISOR) {
   const busy = () => { try { const c = spawn('nice', ['-n', '19', process.execPath, '-e', 'const t=Date.now()+8*60e3;while(Date.now()<t){}'], { stdio: 'ignore' }); process.once('exit', () => { try { c.kill(); } catch {} }); } catch {} };
   setTimeout(busy, 60_000).unref();
@@ -56,12 +78,19 @@ if (SUPERVISOR) {
   // see it. Now the supervisor keeps the last lines the reader printed on error and, after 3 quick crashes in a
   // row, posts them to PR #293 (at most once an hour), so Claude learns of it at once. Errors only, never messages.
   let quickFails = 0, lastCrashPost = 0, errTail = '';
+  // 27 Dec (his "find out why the drops happen"): there was no record of what happened before each drop. The reader's
+  // own log lines (connects, disconnect codes, reconnects, GitHub answers; never message text) are now kept in
+  // WA_DIR/events.log (last ~3000 lines, survives restarts), readable with the {"op":"log"} calendar request.
+  keepLog('[supervisor] server process started');
   const runReader = () => {
     const at = Date.now();
-    child = spawn(process.execPath, [new URL(import.meta.url).pathname], { env: { ...process.env, READER_CHILD: '1' }, stdio: ['ignore', 'inherit', 'pipe'] });
-    child.stderr.on('data', (d) => { process.stderr.write(d); errTail = (errTail + d.toString()).split('\n').filter((l) => l && !/ExperimentalWarning|trace-warnings/.test(l)).slice(-8).join('\n').slice(-900); });
+    child = spawn(process.execPath, [new URL(import.meta.url).pathname], { env: { ...process.env, READER_CHILD: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    keepLog('[supervisor] reader started');
+    child.stdout.on('data', (d) => { process.stdout.write(d); keepLog(d.toString()); });
+    child.stderr.on('data', (d) => { process.stderr.write(d); keepLog(d.toString(), 'err '); errTail = (errTail + d.toString()).split('\n').filter((l) => l && !/ExperimentalWarning|trace-warnings/.test(l)).slice(-8).join('\n').slice(-900); });
     // A quick end (not linked yet, no network) waits 5 min; a normal end restarts at once.
-    child.on('exit', (code) => {
+    child.on('exit', (code, sig) => {
+      keepLog('[supervisor] reader ended: code ' + code + (sig ? ' signal ' + sig : '') + ' after ' + Math.round((Date.now() - at) / 60000) + ' min');
       const quick = Date.now() - at < 60_000;
       quickFails = quick && code ? quickFails + 1 : 0;
       if (quickFails >= 3 && Date.now() - lastCrashPost > 60 * 60_000) {
@@ -870,8 +899,8 @@ const DEAF_MS = 2 * 60 * 60_000;
 let lastDeafAlert = 0, deafFrom = Date.now();
 if (SERVER && MODE === 'run') setInterval(() => {
   if (!isOpen || !curSock || PAIRING) return;
-  const h = Number(new Date().toLocaleString('en-US', { timeZone: 'Asia/Jerusalem', hour: 'numeric', hour12: false })) % 24;
-  if (h < 8 || h >= 22) return;
+  // 27 Dec: also quiet on Shabbat, holidays and Friday afternoons (it reconnected every 2 hours all through Shabbat 26.12)
+  if (groupsQuietTime(new Date())) { deafFrom = Date.now(); return; }
   const since = Math.max(diag.lastNotifyAt, deafFrom);
   if (Date.now() - since < DEAF_MS) return;
   if (Date.now() - lastDeafAlert > 6 * 60 * 60_000) {
@@ -956,7 +985,7 @@ function connect() {
       if (PAIRING && state.creds.registered && readRelink()) { rmSync(RELINK_FILE, { force: true }); postDone('<!-- school-wa v1 relink -->\nLinked again: the server is a new linked device on his phone and messages can arrive live.').catch(() => {}); }
       everOpen = true; isOpen = true; lastBeat = Date.now(); probeFails = 0; wdAttempt = 0;
       console.log('Connected');
-      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startCal({ getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr, relink: (o) => relinkNow(o), selfNotify: async (o) => { const r = setSelfCfg(o); if (o.fireTest) { r.fireTest = await fireNow([{ from: 'בדיקה', chatName: 'בדיקת התראה מיידית', ts: Math.floor(Date.now() / 1000), type: 'text', text: 'TEST: this is a test of the instant alert from the server. Post one short Hebrew line saying the instant alert works.' }]); } if (o.test) { await sendSelf('🧪 בדיקה (אוטומטי): מכאן יגיעו אליך הודעות מהמורים בקבוצות בית הספר. אין צורך לענות.'); r.testSent = true; } return r; }, status: async () => {
+      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startLedger({ token: () => (vaultSecrets().WAKE_GH_TOKEN || '').trim(), quiet: (d) => groupsQuietTime(d), beat: () => ({ connected: isOpen, lastGroupLiveMin: diag.lastGroupLiveAt ? Math.round((Date.now() - diag.lastGroupLiveAt) / 60000) : null, lastLiveMin: diag.lastNotifyAt ? Math.round((Date.now() - diag.lastNotifyAt) / 60000) : null }) }); startCal({ log: (o) => readLog(o), getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr, relink: (o) => relinkNow(o), selfNotify: async (o) => { const r = setSelfCfg(o); if (o.fireTest) { r.fireTest = await fireNow([{ from: 'בדיקה', chatName: 'בדיקת התראה מיידית', ts: Math.floor(Date.now() / 1000), type: 'text', text: 'TEST: this is a test of the instant alert from the server. Post one short Hebrew line saying the instant alert works.' }]); } if (o.test) { await sendSelf('🧪 בדיקה (אוטומטי): מכאן יגיעו אליך הודעות מהמורים בקבוצות בית הספר. אין צורך לענות.'); r.testSent = true; } return r; }, status: async () => {
         // 21 Dec: is this linked device still on his account's device list? (numbers only: device slots, never the phone number)
         let devices = null, thisDevice = null, devicesError = '';
         try {

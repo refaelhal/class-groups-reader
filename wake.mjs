@@ -4,7 +4,7 @@
 // Claude in the channel in ~3 s; Claude judges it and alerts him. A burst (several messages in a few seconds) goes as
 // one comment. Only names of secrets are ever logged, never values. No key yet = nothing is sent (logged once).
 import { vaultSecrets, vaultPublicKey } from './vault.mjs';
-import { track, outboxAdd } from './ledger.mjs';
+import { track, outboxAdd, inboxCopy } from './ledger.mjs';
 import { statfsSync, statSync, readdirSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { totalmem, freemem, arch, cpus } from 'node:os';
@@ -70,7 +70,12 @@ async function post(batch, target, token) {
       if (r.ok) {
         console.log(`[wake] sent ${batch.length} message(s) to #${target}`);
         // 27 Dec: a teacher/staff message waits on the server's unanswered list until the watcher acks it (ledger.mjs)
-        if (target === PR) { try { track((await r.json()).id, 'msg'); } catch (e) { console.log('[wake] track: ' + e.message); } }
+        // and a copy goes to the wake inbox, the one pull request the watcher thread listens to
+        if (target === PR) {
+          let id = 0;
+          try { id = (await r.json()).id; track(id, 'msg'); } catch (e) { console.log('[wake] track: ' + e.message); }
+          await inboxCopy(body, id, token);
+        }
         return;
       }
       console.log(`[wake] GitHub answered ${r.status}`);

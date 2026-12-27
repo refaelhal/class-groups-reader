@@ -20,6 +20,10 @@ const PR = Number(process.env.WAKE_PR || 293);
 const QUIET = Number(process.env.WAKE_QUIET_ISSUE || 302);
 const UNACKED = () => DIR + '/unacked.json';
 const OUTBOX = () => DIR + '/outbox';
+// 27 Dec (his "make sure this never happens again"): the wake inbox. The watcher thread is subscribed to this quiet draft
+// pull request only. It gets a copy of each teacher/staff message, alert and reminder, and nothing else, so calendar
+// answers and test traffic on #293 no longer wake it. #293 stays the full record. WAKE_INBOX_PR=0 turns the copy off.
+const INBOX = Number(process.env.WAKE_INBOX_PR || 304);
 export const STALE_MS = 15 * 60_000, REMIND_MS = 30 * 60_000;
 
 const readJson = (p, d) => { try { return JSON.parse(readFileSync(p, 'utf8')); } catch { return d; } };
@@ -59,10 +63,20 @@ let tokenFn = () => '', quietFn = () => false, beatFn = () => ({});
 const api = (path, init = {}) => fetch('https://api.github.com/repos/' + REPO + path, { ...init, headers: { authorization: 'Bearer ' + tokenFn(), accept: 'application/vnd.github+json', 'user-agent': 'wa-reader', 'content-type': 'application/json', ...(init.headers || {}) }, signal: AbortSignal.timeout(20_000) });
 
 /** POST a comment; returns its id, or 0 if GitHub did not take it. */
-export async function postComment(target, body) {
-  const r = await api(`/issues/${target}/comments`, { method: 'POST', body: JSON.stringify({ body }) });
+export async function postComment(target, body, key = '') {
+  const r = await api(`/issues/${target}/comments`, { method: 'POST', body: JSON.stringify({ body }), ...(key ? { headers: { authorization: 'Bearer ' + key } } : {}) });
   if (!r.ok) { console.log('[ledger] GitHub answered ' + r.status); return 0; }
   return (await r.json()).id || 0;
+}
+/** Copy one #293 post to the wake inbox (kept in the outbox if GitHub refuses it). id = the #293 comment id to ack; key = the
+ *  GitHub key, for callers that run before or without startLedger (the supervisor's crash alert). Never throws. */
+export async function inboxCopy(body, id = 0, key = '') {
+  if (!INBOX) return false;
+  const text = body + (id ? `\n\n\`on #${PR}: ${id}\`` : '');
+  let done = 0;
+  try { done = await postComment(INBOX, text, key); } catch (e) { console.log('[ledger] inbox: ' + e.message); }
+  if (!done) try { outboxAdd(INBOX, text); } catch (e) { console.log('[ledger] inbox not kept: ' + e.message); }
+  return !!done;
 }
 export async function flushOutbox() {
   if (!tokenFn()) return 0;
@@ -74,8 +88,9 @@ export async function flushOutbox() {
     if (!it) { rmSync(p, { force: true }); continue; }
     let id = 0;
     try { id = await postComment(it.target, it.body + '\n\n_(sent late: GitHub did not take it at ' + new Date(it.at).toISOString() + ')_'); } catch (e) { console.log('[ledger] ' + e.message); }
+    if (!id && it.target === INBOX) continue; // a problem with the wake inbox must not hold back #293 or #302
     if (!id) break; // still failing: keep the order, try again later
-    if (it.target === PR && it.kind) track(id, it.kind, it.at);
+    if (it.target === PR && it.kind) { track(id, it.kind, it.at); await inboxCopy(it.body, id); }
     rmSync(p, { force: true }); sent++;
   }
   if (sent) console.log('[ledger] sent ' + sent + ' kept comment(s)');
@@ -98,7 +113,9 @@ export async function tick(now = Date.now()) {
   }
   if (stale && !quietFn(new Date(now)) && now - lastRemind >= REMIND_MS) {
     lastRemind = now;
-    await postComment(PR, `<!-- school-wa v1 reminder -->\n${p.count} item(s) on #${PR} not answered yet (oldest ${p.oldestMin} minutes): comment ids ${p.ids.join(', ')}. Watcher: handle them, then send {"op":"ack","upTo":<newest handled id>}.`).catch(() => 0);
+    const note = `<!-- school-wa v1 reminder -->\n${p.count} item(s) on #${PR} not answered yet (oldest ${p.oldestMin} minutes): comment ids ${p.ids.join(', ')}. Watcher: handle them, then send {"op":"ack","upTo":<newest handled id>}.`;
+    await postComment(PR, note).catch(() => 0);
+    await inboxCopy(note);
   }
   if (now - lastBeat >= 15 * 60_000) {
     lastBeat = now;

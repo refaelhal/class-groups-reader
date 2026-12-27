@@ -45,11 +45,15 @@ const SERVER = !!process.env.WA_DIR;
 const SUPERVISOR = SERVER && MODE === 'run' && !process.env.READER_CHILD;
 const EVENTS = DIR + '/events.log';
 let logLines = 0;
+// 27 Dec: only the reader's own one-line notes are kept. The encryption library prints whole session objects (keys)
+// on several lines; those lines start with spaces or braces or name keys, and are never written.
+const logSafe = (l) => !!l.trim() && !/^[\s{}\]]/.test(l) && !/<Buffer|privKey|ExperimentalWarning|trace-warnings/.test(l) && (/^(\[|save |Connected|Closed|WhatsApp)/.test(l) || !/key|session|ratchet|chain/i.test(l));
+if (SUPERVISOR) { try { writeFileSync(EVENTS, readFileSync(EVENTS, 'utf8').split('\n').filter((l) => logSafe(l.slice(21))).join('\n') + '\n'); } catch {} }
 function keepLog(text, pre = '') {
   if (!SERVER) return;
   try {
     const at = new Date().toISOString().slice(0, 19) + 'Z ';
-    const lines = String(text).split('\n').filter((l) => l.trim() && !/ExperimentalWarning|trace-warnings/.test(l)).map((l) => at + pre + l.slice(0, 400));
+    const lines = String(text).split('\n').filter(logSafe).map((l) => at + pre + l.slice(0, 400));
     if (!lines.length) return;
     appendFileSync(EVENTS, lines.join('\n') + '\n');
     if ((logLines += lines.length) > 500) { logLines = 0; const all = readFileSync(EVENTS, 'utf8').split('\n'); if (all.length > 4000) writeFileSync(EVENTS, all.slice(-3000).join('\n')); }

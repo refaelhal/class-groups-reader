@@ -31,7 +31,21 @@ test('a comment GitHub refuses is kept and sent later, and a teacher one is then
   assert.equal(await L.flushOutbox(), 1);
   assert.equal(L.outboxCount(), 0);
   assert.equal(L.pending().count, 1);
+  assert.ok(calls.some((c) => c.url.endsWith('/issues/304/comments') && c.body.body.includes('hello teacher') && c.body.body.includes('on #293: ')));
   L.ack(999999);
+});
+
+test('inbox copy: sent once, and kept in the outbox when GitHub refuses it', async () => {
+  calls.length = 0;
+  assert.equal(await L.inboxCopy('teacher text', 77), true);
+  assert.deepEqual(calls.map((c) => c.url.split('/').slice(-3).join('/')), ['issues/304/comments']);
+  fail = true;
+  assert.equal(await L.inboxCopy('second', 78), false);
+  assert.equal(L.outboxCount(), 1);
+  fail = false; calls.length = 0;
+  assert.equal(await L.flushOutbox(), 1);
+  assert.equal(calls.length, 1); // an inbox item is not copied again
+  assert.equal(L.pending().count, 0);
 });
 
 test('15 minutes unanswered: label + one reminder + heartbeat; answered: label removed', async () => {

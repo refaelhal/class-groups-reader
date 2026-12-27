@@ -9,7 +9,7 @@ import { readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { vaultSecrets, vaultAdd } from './vault.mjs';
-import { track, outboxAdd, ack, pending, outboxCount } from './ledger.mjs';
+import { track, outboxAdd, inboxCopy, ack, pending, outboxCount } from './ledger.mjs';
 
 const REPO = process.env.WAKE_REPO || 'refaelhal/school-tracker';
 const PR = Number(process.env.WAKE_PR || 293);
@@ -475,6 +475,11 @@ async function run(o) {
   if (o.op === 'log') return { log: hooks.log ? hooks.log(o) : [] }; // 27 Dec: the reader's own recent log lines (never message text)
   if (o.op === 'wakeme') { // 24 Dec: test the wake. 27 Dec: delayMin [n, ...] posts the same test comment n minutes later (max 120)
     const later = [].concat(o.delayMin || []).map(Number).filter((n) => n > 0 && n <= 120).slice(0, 5);
+    if (o.inbox) { // 27 Dec: the same test on the wake inbox pull request
+      const test = (n) => inboxCopy('<!-- school-wa v1 test -->\nTest, not a school message: ' + String(o.tag || 'op').replace(/[^A-Za-z0-9._:-]/g, '').slice(0, 40) + (n ? ', posted after ' + n + ' min' : ''));
+      for (const n of later) setTimeout(() => test(n), n * 60_000).unref?.();
+      return later.length ? { scheduled: later, inbox: true } : { inbox: await test(0) };
+    }
     for (const n of later) setTimeout(() => wakeNow('test-' + String(o.tag || 'op') + '-after-' + n + 'm').catch((e) => console.log('[wake] ' + e.message)), n * 60_000).unref?.();
     if (later.length) return { scheduled: later };
     return { wake: await wakeNow('test-' + String(o.tag || 'op')) };
@@ -649,7 +654,7 @@ async function answer(text) {
   for (let i = 0; i < 3; i++) {
     try {
       const r = await gh(`/issues/${PR}/comments`, { method: 'POST', body: JSON.stringify({ body }) });
-      if (r.ok) { if (kind) track((await r.json()).id, kind); return; }
+      if (r.ok) { if (kind) { const id = (await r.json()).id; track(id, kind); await inboxCopy(body, id, token); } return; }
       console.log('[cal] answer: GitHub answered ' + r.status);
       if (r.status === 401 || r.status === 404) break;
     } catch (e) { console.log('[cal] answer post failed: ' + e.message); }

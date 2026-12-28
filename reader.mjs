@@ -8,6 +8,7 @@
 //
 // MODE=pair  PHONE=972...  -> asks WhatsApp for an 8-letter pairing code and posts it as this commit's status
 // MODE=run                 -> stays connected (on the server: until a crash or an update restarts it)
+import { unwrap, classify, quotedText } from './msgkind.mjs';
 import makeWASocket, { Browsers, DisconnectReason, useMultiFileAuthState, isJidGroup, fetchLatestWaWebVersion, downloadMediaMessage, decryptPollVote, jidNormalizedUser } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { gzipSync } from 'node:zlib';
@@ -218,7 +219,7 @@ function setSchool(v) {
 }
 if (SERVER) try { const v = JSON.parse(readFileSync(SCHOOL_FILE, 'utf8')); skip = new Set(v.skip || []); keep = new Set(v.keep || []); } catch {}
 const MEDIA_TYPES = new Set(['image', 'audio', 'document', 'video', 'sticker']); // 21 Dec: a sticker can carry text, so Claude sees it as a picture
-const TYPES = { conversation: 'text', extendedTextMessage: 'text', imageMessage: 'image', videoMessage: 'video', documentMessage: 'document', documentWithCaptionMessage: 'document', audioMessage: 'audio', stickerMessage: 'sticker', pollCreationMessage: 'poll', pollCreationMessageV2: 'poll', pollCreationMessageV3: 'poll', locationMessage: 'location', contactMessage: 'contact' };
+// the kinds themselves: msgkind.mjs
 // HIS OWN POLL VOTES (his 14 Dec 15:02 "next time detect it yourself"): a vote is encrypted with the poll's secret, so
 // every poll's secret + options are kept on disk (14 days) and his own vote is decrypted into a normal 'vote' message
 // ("הצבעתי: <option>"). Only HIS votes are read; other people's votes are skipped.
@@ -313,10 +314,7 @@ function take(m, live = false) {
   const author = m.key.fromMe ? '' : (m.key.participant || m.participant || m.key.participantAlt || (isJidGroup(chat) ? '' : chat));
   const authorAlt = m.key.participantAlt || m.key.participantPn || m.key.remoteJidAlt || '';
   if (author && m.pushName) { person(author, m.pushName); if (authorAlt) person(authorAlt, m.pushName); }
-  let msg = m.message;
-  if (msg.ephemeralMessage) msg = msg.ephemeralMessage.message;
-  if (msg.viewOnceMessage) msg = msg.viewOnceMessage.message;
-  if (msg.documentWithCaptionMessage) msg = { documentMessage: msg.documentWithCaptionMessage.message?.documentMessage };
+  let msg = unwrap(m.message);
   // 16 Dec 17:30 (his "the Rabbi's long message about tomorrow's test never reached me"): a teacher EDITS a message (adds the
   // list, fixes the time) and WhatsApp sends that as a protocolMessage (type MESSAGE_EDIT) with no text of its own, which
   // was dropped, so only the first words were ever saved. An edit is now saved as a NEW message (id <orig>e<time>, edited:true)
@@ -324,6 +322,7 @@ function take(m, live = false) {
   let editOf = '';
   if (msg.editedMessage) { const pm = msg.editedMessage.message?.protocolMessage; if (pm?.editedMessage) { editOf = pm.key?.id || ''; msg = pm.editedMessage; } }
   else if (msg.protocolMessage?.editedMessage) { editOf = msg.protocolMessage.key?.id || ''; msg = msg.protocolMessage.editedMessage; }
+  if (editOf) msg = unwrap(msg);
   if (msg.pollUpdateMessage) {
     if (!m.key.fromMe) return;
     const v = myVote(m, msg.pollUpdateMessage);
@@ -332,19 +331,17 @@ function take(m, live = false) {
       text: v.chosen.length ? 'הצבעתי: ' + v.chosen.join(' / ') : 'ביטלתי את ההצבעה', fileName: '', quoted: v.poll.title || '', poll: v.poll.options };
     return; // 17 Dec: messages are no longer copied to the server database (nothing reads it)
   }
-  const kind = Object.keys(msg).find((k) => TYPES[k]);
-  if (!kind) return;
-  const body = msg[kind] ?? {};
-  let text = typeof body === 'string' ? body : body.text || body.caption || body.name || '';
-  // 21 Dec (his "every kind of thing"): a contact card and a location carry their details as text, so Claude can read them.
-  if (kind === 'contactMessage') text = ['contact: ' + (body.displayName || ''), ...(String(body.vcard || '').match(/TEL[^:]*:[^\r\n]+/g) || []).map((l) => 'phone: ' + l.split(':').pop())].join('\n');
-  if (kind === 'locationMessage') text = ['location: ' + [body.name, body.address].filter(Boolean).join(', '), body.degreesLatitude != null ? `${body.degreesLatitude},${body.degreesLongitude}` : ''].filter(Boolean).join('\n');
+  // 28 Dec: a kind the reader doesn't know used to be dropped here without a word (a poll about the physics quiz was lost).
+  const c = classify(msg);
+  if (!c) return;
+  if (c.type === 'other') { if (live) console.log('[kind] unknown message kind: ' + c.kind); else if (c.unreadable) return; }
+  const { body, text } = c;
   const ctx = body.contextInfo;
-  const quoted = ctx?.quotedMessage ? (ctx.quotedMessage.conversation || ctx.quotedMessage.extendedTextMessage?.text || ctx.quotedMessage.imageMessage?.caption || '') : '';
+  const quoted = quotedText(ctx?.quotedMessage);
   const rec = {
     id: editOf ? editOf + 'e' + createHash('md5').update(text).digest('hex').slice(0, 8) : m.key.id, ...(editOf ? { edited: true } : {}), chat, chatName: groups[chat]?.name || '', from: m.pushName || people[author] || people[authorAlt] || '', author, authorAlt: authorAlt || undefined, fromMe: !!m.key.fromMe,
-    ts: Number(m.messageTimestamp) || Math.floor(Date.now() / 1000), type: TYPES[kind], text,
-    fileName: body.fileName || '', quoted, poll: kind.startsWith('poll') ? (body.options || []).map((o) => o.optionName) : undefined,
+    ts: Number(m.messageTimestamp) || Math.floor(Date.now() / 1000), type: c.type, text,
+    fileName: body.fileName || '', quoted, poll: c.options,
   };
   const key = `msg:${chat}:${rec.id}`;
   const secret = m.message?.messageContextInfo?.messageSecret || msg.messageContextInfo?.messageSecret;
@@ -686,12 +683,8 @@ function askPhone(chat, id, hint = {}) {
   });
 }
 function mediaBody(m) {
-  let msg = m.message || {};
-  if (msg.ephemeralMessage) msg = msg.ephemeralMessage.message || {};
-  if (msg.viewOnceMessage) msg = msg.viewOnceMessage.message || {};
-  if (msg.viewOnceMessageV2) msg = msg.viewOnceMessageV2.message || {};
-  if (msg.documentWithCaptionMessage) msg = msg.documentWithCaptionMessage.message || {};
-  const k = ['documentMessage', 'imageMessage', 'videoMessage', 'audioMessage'].find((x) => msg[x]);
+  const msg = unwrap(m.message);
+  const k = ['documentMessage', 'imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage'].find((x) => msg[x]);
   return k ? msg[k] : null;
 }
 // Used by cal.mjs: the bytes of a school file (from disk, the old database, or his phone again).

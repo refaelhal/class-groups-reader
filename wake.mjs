@@ -22,7 +22,7 @@ let timer = null, sending = false, warnedNoKey = false;
 
 const clip = (s, n) => (s && s.length > n ? s.slice(0, n) + ' …' : s || '');
 const hhmm = (ts) => new Date(ts * 1000).toLocaleTimeString('en-GB', { timeZone: 'Asia/Jerusalem', hour: '2-digit', minute: '2-digit' });
-const KIND = { image: '📷 photo', video: '🎥 video', audio: '🎤 voice note', document: '📄 file', sticker: 'sticker', poll: '📊 poll' };
+const KIND = { image: '📷 photo', video: '🎥 video', audio: '🎤 voice note', document: '📄 file', sticker: 'sticker', poll: '📊 poll', event: '📅 event', other: '❔ other kind of message' };
 
 // 17 Dec (his "Make all six"): a photo, video, voice note or file is sent at once ("details follow"); a second note
 // (followUp) brings the picture, transcript or file text when ready.

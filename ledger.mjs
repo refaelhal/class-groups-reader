@@ -121,7 +121,7 @@ export async function tick(now = Date.now()) {
     lastBeat = now;
     const b = beatFn();
     const at = new Date(now).toISOString();
-    const body = `The WhatsApp server posts here every school message that is not from a teacher or staff member (students, and David's own messages as context). Teacher/staff messages and alerts go to PR #${PR}, which wakes the watcher thread at once.\n\n<!-- school-heartbeat v1 ${at} -->\nServer heartbeat: ${at}\nWhatsApp connected: ${b.connected ? 'yes' : 'no'}\nLast live group message: ${b.lastGroupLiveMin ?? '?'} min ago\nLast live message of any kind: ${b.lastLiveMin ?? '?'} min ago\nUnanswered on #${PR}: ${p.count}${p.count ? ' (oldest ' + p.oldestMin + ' min)' : ''}\nWaiting in outbox: ${outboxCount()}`;
+    const body = `The WhatsApp server posts here every school message that is not from a teacher or staff member (students, and David's own messages as context). Teacher/staff messages and alerts go to PR #${PR}, which wakes the watcher thread at once.\n\n<!-- school-heartbeat v1 ${at} -->\nServer heartbeat: ${at}\nWhatsApp connected: ${b.connected ? 'yes' : 'no'}\nLast live group message: ${b.lastGroupLiveMin ?? '?'} min ago\nLast live message of any kind: ${b.lastLiveMin ?? '?'} min ago\nUnanswered on #${PR}: ${p.count}${p.count ? ' (oldest ' + p.oldestMin + ' min)' : ''}\nWaiting in outbox: ${outboxCount()}${(b.polls || []).map((x) => '\n' + x).join('')}`;
     await api(`/issues/${QUIET}`, { method: 'PATCH', body: JSON.stringify({ body }) }).catch(() => null);
   }
 }

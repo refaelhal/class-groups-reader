@@ -9,6 +9,7 @@
 // MODE=pair  PHONE=972...  -> asks WhatsApp for an 8-letter pairing code and posts it as this commit's status
 // MODE=run                 -> stays connected (on the server: until a crash or an update restarts it)
 import { unwrap, classify, quotedText } from './msgkind.mjs';
+import { idBook, addPoll, openVote, setVote, addHistoryVotes, summaries, lineOf } from './polls.mjs';
 import makeWASocket, { Browsers, DisconnectReason, useMultiFileAuthState, isJidGroup, fetchLatestWaWebVersion, downloadMediaMessage, decryptPollVote, jidNormalizedUser } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { gzipSync } from 'node:zlib';
@@ -220,35 +221,31 @@ function setSchool(v) {
 if (SERVER) try { const v = JSON.parse(readFileSync(SCHOOL_FILE, 'utf8')); skip = new Set(v.skip || []); keep = new Set(v.keep || []); } catch {}
 const MEDIA_TYPES = new Set(['image', 'audio', 'document', 'video', 'sticker']); // 21 Dec: a sticker can carry text, so Claude sees it as a picture
 // the kinds themselves: msgkind.mjs
-// HIS OWN POLL VOTES (his 14 Dec 15:02 "next time detect it yourself"): a vote is encrypted with the poll's secret, so
-// every poll's secret + options are kept on disk (14 days) and his own vote is decrypted into a normal 'vote' message
-// ("הצבעתי: <option>"). Only HIS votes are read; other people's votes are skipped.
+// POLL VOTES (his 14 Dec 15:02 "next time detect it yourself"; 28 Dec 18:56 "תעשה שאתה רואה הצבעות"): a vote is encrypted with
+// the poll's secret, so every school poll's secret + options are kept on disk (14 days) and the votes are counted per
+// option (polls.mjs). Only totals, and a teacher's own vote, ever leave the server. A vote wakes nobody.
 const POLLS_FILE = DIR + '/polls.json';
 let polls = {};
 try { polls = JSON.parse(readFileSync(POLLS_FILE, 'utf8')); } catch {}
-function savePoll(id, p) {
-  polls[id] = p;
-  const old = Date.now() / 1000 - 14 * 86400;
-  for (const [k, v] of Object.entries(polls)) if ((v.ts || 0) < old) delete polls[k];
-  try { mkdirSync(DIR, { recursive: true }); writeFileSync(POLLS_FILE, JSON.stringify(polls)); } catch {}
+const ids = idBook();
+let pollsTimer = null;
+function savePolls() { // a burst of votes is one write
+  pollsTimer ??= setTimeout(() => { pollsTimer = null; try { mkdirSync(DIR, { recursive: true }); writeFileSync(POLLS_FILE, JSON.stringify(polls), { mode: 0o600 }); } catch {} }, 2000);
 }
-function myVote(m, upd) {
-  const pk = upd.pollCreationMessageKey || {};
-  const p = polls[pk.id];
-  if (!p || !p.secret || !upd.vote?.encPayload) return null;
-  const me = curSock?.user || {};
-  const voters = [...new Set([me.id, me.lid, m.key.participant, m.key.participantAlt].filter(Boolean).map((j) => jidNormalizedUser(j)))];
-  const creators = [...new Set([...(p.creators || []), pk.participant, ...(pk.fromMe ? voters : [])].filter(Boolean).map((j) => jidNormalizedUser(j)))];
-  const pollEncKey = Buffer.from(p.secret, 'base64');
-  for (const c of creators) for (const v of voters) {
-    try {
-      const vote = decryptPollVote(upd.vote, { pollEncKey, pollCreatorJid: c, pollMsgId: pk.id, voterJid: v });
-      const byHash = Object.fromEntries((p.options || []).map((o) => [createHash('sha256').update(Buffer.from(o)).digest('hex'), o]));
-      return { poll: p, chosen: (vote.selectedOptions || []).map((h) => byHash[Buffer.from(h).toString('hex')] || '?') };
-    } catch {}
-  }
-  return null;
+const mine = () => [curSock?.user?.id, curSock?.user?.lid].filter(Boolean).map((j) => jidNormalizedUser(j));
+const whoIs = (key) => ids.all(key?.fromMe ? mine() : [key?.participant, key?.participantAlt]);
+function takeVote(m, upd) {
+  const pk = upd.pollCreationMessageKey || {}, p = polls[pk.id];
+  if (!p || p.chat !== m.key.remoteJid) { diag.pollVotesNoPoll = (diag.pollVotesNoPoll || 0) + 1; return; }
+  const voters = whoIs({ fromMe: m.key.fromMe, participant: m.key.participant || m.participant, participantAlt: m.key.participantAlt });
+  const hashes = openVote(p, pk.id, upd.vote, voters, ids.all([...(p.creators || []), pk.participant, ...(pk.fromMe ? mine() : [])]), decryptPollVote);
+  if (!hashes) { diag.pollVotesClosed = (diag.pollVotesClosed || 0) + 1; return; }
+  diag.pollVotes = (diag.pollVotes || 0) + 1;
+  setVote(p, { ids: voters, hashes, ts: upd.senderTimestampMs || Number(m.messageTimestamp) * 1000 });
+  savePolls();
 }
+const teacherIds = (l) => { const t = selfCfg().authors || []; return l.map(digits).some((d) => d && t.includes(d)); };
+const pollList = (o = {}) => summaries(polls, teacherIds, o);
 const forwardedIds = new Set(); // chat:id already sent to Claude this run (catch-up dedupe)
 // 21 Dec (his "a message just came in the לשון group" but nothing arrived): counts only, read back with the
 // `status` op, so Claude can see whether WhatsApp delivers anything live and why a school message is dropped.
@@ -313,6 +310,7 @@ function take(m, live = false) {
   // History-sync messages carry the group sender in m.participant, not m.key.participant (that left senders as '?').
   const author = m.key.fromMe ? '' : (m.key.participant || m.participant || m.key.participantAlt || (isJidGroup(chat) ? '' : chat));
   const authorAlt = m.key.participantAlt || m.key.participantPn || m.key.remoteJidAlt || '';
+  ids.link([author, authorAlt]);
   if (author && m.pushName) { person(author, m.pushName); if (authorAlt) person(authorAlt, m.pushName); }
   let msg = unwrap(m.message);
   // 16 Dec 17:30 (his "the Rabbi's long message about tomorrow's test never reached me"): a teacher EDITS a message (adds the
@@ -323,14 +321,7 @@ function take(m, live = false) {
   if (msg.editedMessage) { const pm = msg.editedMessage.message?.protocolMessage; if (pm?.editedMessage) { editOf = pm.key?.id || ''; msg = pm.editedMessage; } }
   else if (msg.protocolMessage?.editedMessage) { editOf = msg.protocolMessage.key?.id || ''; msg = msg.protocolMessage.editedMessage; }
   if (editOf) msg = unwrap(msg);
-  if (msg.pollUpdateMessage) {
-    if (!m.key.fromMe) return;
-    const v = myVote(m, msg.pollUpdateMessage);
-    if (!v) return;
-    const rec = { id: m.key.id, chat, chatName: groups[chat]?.name || '', from: '', author: '', fromMe: true, ts: Number(m.messageTimestamp) || Math.floor(Date.now() / 1000), type: 'vote',
-      text: v.chosen.length ? 'הצבעתי: ' + v.chosen.join(' / ') : 'ביטלתי את ההצבעה', fileName: '', quoted: v.poll.title || '', poll: v.poll.options };
-    return; // 17 Dec: messages are no longer copied to the server database (nothing reads it)
-  }
+  if (msg.pollUpdateMessage) { try { takeVote(m, msg.pollUpdateMessage); } catch (e) { console.log('[polls] ' + e.message); } return; }
   // 28 Dec: a kind the reader doesn't know used to be dropped here without a word (a poll about the physics quiz was lost).
   const c = classify(msg);
   if (!c) return;
@@ -344,8 +335,12 @@ function take(m, live = false) {
     fileName: body.fileName || '', quoted, poll: c.options,
   };
   const key = `msg:${chat}:${rec.id}`;
-  const secret = m.message?.messageContextInfo?.messageSecret || msg.messageContextInfo?.messageSecret;
-  if (rec.poll && secret && !polls[m.key.id]) savePoll(m.key.id, { chat, ts: rec.ts, title: text, options: rec.poll, secret: Buffer.from(secret).toString('base64'), creators: [author, authorAlt].filter(Boolean) });
+  if (rec.poll) {
+    const secret = m.message?.messageContextInfo?.messageSecret || msg.messageContextInfo?.messageSecret || m.messageSecret;
+    const p = addPoll(polls, m.key.id, { chat, chatName: rec.chatName, from: rec.fromMe ? 'David' : rec.from, ts: rec.ts, title: text, options: rec.poll, secret: secret?.length ? Buffer.from(secret).toString('base64') : '', creators: rec.fromMe ? mine() : [author, authorAlt], live });
+    diag.pollHistoryVotes = (diag.pollHistoryVotes || 0) + addHistoryVotes(p, m.pollUpdates, whoIs);
+    savePolls();
+  }
   // 21 Dec (his "always catch old and new messages; if something is lost, find it"): every school message is saved again,
   // live or from history, so the msgs op can read back any day and a missed one can be found and judged later.
   if (SERVER && keep.has(chat)) saveRec(key, rec);
@@ -983,7 +978,7 @@ function connect() {
       if (PAIRING && state.creds.registered && readRelink()) { rmSync(RELINK_FILE, { force: true }); postDone('<!-- school-wa v1 relink -->\nLinked again: the server is a new linked device on his phone and messages can arrive live.').catch(() => {}); }
       everOpen = true; isOpen = true; lastBeat = Date.now(); probeFails = 0; wdAttempt = 0;
       console.log('Connected');
-      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startLedger({ token: () => (vaultSecrets().WAKE_GH_TOKEN || '').trim(), quiet: (d) => groupsQuietTime(d), beat: () => ({ connected: isOpen, lastGroupLiveMin: diag.lastGroupLiveAt ? Math.round((Date.now() - diag.lastGroupLiveAt) / 60000) : null, lastLiveMin: diag.lastNotifyAt ? Math.round((Date.now() - diag.lastNotifyAt) / 60000) : null }) }); startCal({ log: (o) => readLog(o), allGroups: () => Object.entries(withLists()).filter(([j, c]) => c.kind === 'group').map(([jid, c]) => ({ jid, name: c.name || '', size: c.size || 0, lists: c.lists, kept: keep.has(jid) })).sort((a, b) => (b.kept - a.kept) || a.name.localeCompare(b.name)), keepAdd: async (jid) => {
+      if (SERVER && MODE === 'run') { if (wdTripped) { wdTripped = false; wakeHelloAgain(); } else wakeHello(); catchUp(sock, true); startLedger({ token: () => (vaultSecrets().WAKE_GH_TOKEN || '').trim(), quiet: (d) => groupsQuietTime(d), beat: () => ({ connected: isOpen, lastGroupLiveMin: diag.lastGroupLiveAt ? Math.round((Date.now() - diag.lastGroupLiveAt) / 60000) : null, lastLiveMin: diag.lastNotifyAt ? Math.round((Date.now() - diag.lastNotifyAt) / 60000) : null, polls: pollList({ activeHours: 24 }).slice(0, 8).map(lineOf) }) }); startCal({ polls: (o) => pollList({ q: String(o.q || ''), days: Number(o.days) || 14 }).slice(0, 40), log: (o) => readLog(o), allGroups: () => Object.entries(withLists()).filter(([j, c]) => c.kind === 'group').map(([jid, c]) => ({ jid, name: c.name || '', size: c.size || 0, lists: c.lists, kept: keep.has(jid) })).sort((a, b) => (b.kept - a.kept) || a.name.localeCompare(b.name)), keepAdd: async (jid) => {
         // 27 Dec: a group he names is added to the watched list (saved where the 10-minute reload reads it, so it stays)
         if (!/@g\.us$/.test(String(jid)) || !groups[jid]) throw new Error('not one of his groups: ' + jid);
         const cur = { keep: [...keep], skip: [...skip].filter((j) => j !== jid) };
@@ -1010,10 +1005,11 @@ function connect() {
           groups[jid] = { name: g.subject, kind: 'group', size: ps.length, admins: ps.filter((p) => p.admin).map((p) => p.id) };
           // link each member's ids (lid <-> phone) so a name known under one id shows for the other; else show the number
           for (const p of ps) {
-            const ids = [p.id, p.lid, p.phoneNumber, p.jid].filter(Boolean);
-            const pn = ids.find((x) => x.endsWith('@s.whatsapp.net'));
-            const name = ids.map((x) => people[x]).find(Boolean) || (pn ? pn.replace(/@.*/, '').replace(/^972/, '0') : '');
-            for (const x of ids) if (!people[x] || /^[0-9+]+$/.test(people[x])) person(x, name);
+            const all = [p.id, p.lid, p.phoneNumber, p.jid].filter(Boolean);
+            ids.link(all);
+            const pn = all.find((x) => x.endsWith('@s.whatsapp.net'));
+            const name = all.map((x) => people[x]).find(Boolean) || (pn ? pn.replace(/@.*/, '').replace(/^972/, '0') : '');
+            for (const x of all) if (!people[x] || /^[0-9+]+$/.test(people[x])) person(x, name);
           }
         }
         groupsDirty = true;

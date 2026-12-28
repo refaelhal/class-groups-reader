@@ -8,7 +8,7 @@
 import { readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { vaultSecrets, vaultAdd } from './vault.mjs';
+import { vaultSecrets, vaultAdd, vaultSet } from './vault.mjs';
 import { track, outboxAdd, inboxCopy, ack, pending, outboxCount } from './ledger.mjs';
 import { makeReminders } from './rem.mjs';
 
@@ -139,7 +139,7 @@ const summary = (e) => unesc(prop(e.ev, 'SUMMARY')?.value || '');
 function describe(e, full) {
   return { title: summary(e), start: readWhen(prop(e.ev, 'DTSTART')), end: readWhen(prop(e.ev, 'DTEND')), uid: prop(e.ev, 'UID')?.value || '',
     repeats: !!prop(e.ev, 'RRULE') || /RECURRENCE-ID/.test(e.ev) || (e.ics.match(/BEGIN:VEVENT/g) || []).length > 1,
-    notes: unesc(prop(e.ev, 'DESCRIPTION')?.value || '').slice(0, full ? 20000 : 400), extra: e.ev.split(/\r?\n/).map((l) => l.split(/[;:]/)[0]).filter((k) => k.startsWith('X-')),
+    notes: prop(e.ev, 'X-SCHOOL-SECRET') ? '(private, not shown)' : unesc(prop(e.ev, 'DESCRIPTION')?.value || '').slice(0, full ? 20000 : 400), extra: e.ev.split(/\r?\n/).map((l) => l.split(/[;:]/)[0]).filter((k) => k.startsWith('X-')),
     attachments: (e.ev.match(/^ATTACH[;:]/gm) || []).length, files: attachNames(e.ev) };
 }
 function attachNames(ev) {
@@ -457,7 +457,17 @@ async function sweep(o = {}) { // move every event of the tasks calendar that en
 
 // 28 Dec (his ask): the "בית ספר" list of the iPhone's Reminders app, kept with the same iCloud access (rem.mjs).
 export const remHelpers = { dav, home: async () => { await calendars(); return homeUrl; }, ilToUtc, ilText, utc, esc, unesc, fold, unfold, tag, hrefOf, xmlDecode, xmlEsc, readWhen };
-const reminders = makeReminders(remHelpers);
+const reminders = makeReminders(remHelpers, {
+  config: () => { const s = vaultSecrets(); return s.REM_URL && s.REM_PASS && /^https:\/\//.test(s.REM_URL) ? { url: s.REM_URL, user: s.REM_USER || 'school', pass: s.REM_PASS } : null; },
+  savePass: vaultSet,
+  note: async (pass) => { // for him alone: an event in his own calendar. X-SCHOOL-SECRET keeps its text out of every answer here.
+    const uid = 'school-wa-' + randomUUID(), day = ilDate(), next = addDays(day, 1);
+    const ev = times([`UID:${uid}`, `DTSTAMP:${utc(new Date())}`, 'X-SCHOOL-SECRET:1', 'SUMMARY:' + esc('סיסמה לרשימת התזכורות "בית ספר"'), 'DESCRIPTION:' + esc(pass)].join('\r\n'), day, next);
+    const r = await dav((await calUrl(EVENTS_CAL)) + uid + '.ics', 'PUT', { body: wrap(ev), headers: { 'content-type': 'text/calendar; charset=utf-8', 'if-none-match': '*' } });
+    if (!r.ok) throw new Error('iCloud refused the password event (' + r.status + ')');
+    return { calendar: EVENTS_CAL, date: day, uid };
+  },
+});
 
 async function run(o) {
   if (reminders.has(o.op)) return reminders.run(o);

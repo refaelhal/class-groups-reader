@@ -13,10 +13,12 @@
 //   rem-done  {uid, done?}                              done:false opens it again
 //   rem-del   {uid}
 //   rem-rmlist {}                                       only when the list is empty
+//   rem-newpass {}                                      a new password for the list's own server (never shown in the answer)
 // Nothing outside this list can be changed here, and repeating reminders (made by him on the phone) are left alone.
-import { randomUUID } from 'node:crypto';
+import { randomUUID, randomInt, createHash } from 'node:crypto';
 
 export const REM_LIST = 'בית ספר';
+export const REM_USER = 'school';
 const TZ = 'Asia/Jerusalem';
 const VTZ = ['BEGIN:VTIMEZONE', 'TZID:' + TZ,
   'BEGIN:DAYLIGHT', 'DTSTART:20130329T020000', 'TZOFFSETFROM:+0200', 'TZOFFSETTO:+0300', 'TZNAME:IDT', 'RRULE:FREQ=YEARLY;BYMONTH=3;BYMONTHDAY=23,24,25,26,27,28,29;BYDAY=FR', 'END:DAYLIGHT',
@@ -47,8 +49,21 @@ function put(lines, k, line) { // replace, add, or (line == null) remove one pro
 }
 
 /** h = cal.mjs helpers: dav, home, ilToUtc, ilText, utc, esc, unesc, fold, unfold, tag, hrefOf, xmlDecode, xmlEsc, readWhen */
-export function makeReminders(h) {
-  let listUrl = '';
+export function makeReminders(hBase, own = {}) {
+  // Where the list lives: in iCloud, or (once the vault holds REM_URL + REM_PASS) on its own small server, which the
+  // iPhone can add without his Apple password. own = { config() -> {url, user, pass} | null, savePass(pass), note(text) }.
+  let listUrl = '', listAt = '';
+  const cfg = () => (own.config ? own.config() : null);
+  const h = { ...hBase,
+    home: async () => { const c = cfg(); return c ? new URL('/dav/home/', c.url).toString() : hBase.home(); },
+    dav: async (url, method, { depth, body, headers = {} } = {}) => {
+      const c = cfg();
+      if (!c) return hBase.dav(url, method, { depth, body, headers });
+      if (new URL(url).origin !== new URL(c.url).origin) throw new Error('not the reminders server');
+      const r = await fetch(url, { method, body, redirect: 'error', headers: { authorization: 'Basic ' + Buffer.from(c.user + ':' + c.pass).toString('base64'), 'user-agent': 'wa-reader', ...(depth != null ? { depth: String(depth) } : {}), ...headers }, signal: AbortSignal.timeout(30_000) });
+      if (r.status === 401) throw new Error('the reminders server refused the password (401)');
+      return r;
+    } };
   const stamp = () => h.utc(new Date());
   const localStamp = (s) => s.replace(/[-:]/g, '').replace(' ', 'T') + '00';
   function check(due, what) {
@@ -70,18 +85,20 @@ export function makeReminders(h) {
 
   async function lists() {
     const home = await h.home();
-    const r = await h.dav(home, 'PROPFIND', { depth: 1, headers: XML, body: '<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:s="http://calendarserver.org/ns/"><d:prop><d:displayname/><d:resourcetype/><c:supported-calendar-component-set/><s:pushkey/><s:push-transports/></d:prop></d:propfind>' });
+    const r = await h.dav(home, 'PROPFIND', { depth: 1, headers: XML, body: '<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:s="http://calendarserver.org/ns/" xmlns:x="urn:school-reminders"><d:prop><x:phone/><d:displayname/><d:resourcetype/><c:supported-calendar-component-set/><s:pushkey/><s:push-transports/></d:prop></d:propfind>' });
     if (r.status !== 207) throw new Error('iCloud did not list the calendars (' + r.status + ')');
     const xml = await r.text(), out = [];
     for (const x of h.tag(xml, 'response')) {
       const comps = [...(h.tag(x, 'supported-calendar-component-set')[0] || '').matchAll(/name=["']([A-Z]+)["']/g)].map((m) => m[1]);
       if (/calendar/.test(h.tag(x, 'resourcetype')[0] || '')) out.push({ name: h.xmlDecode((h.tag(x, 'displayname')[0] || '').trim()), comps, url: new URL(h.hrefOf(x), home).toString() });
     }
-    return { home, all: out, push: /<[^>]*push-transports[^>\/]*>\s*</.test(xml), pushkey: /<[^>]*pushkey[^>\/]*>[^<]/.test(xml) };
+    return { home, all: out, push: /<[^>]*push-transports[^>\/]*>\s*</.test(xml), pushkey: /<[^>]*pushkey[^>\/]*>[^<]/.test(xml), phone: (() => { try { return JSON.parse(h.xmlDecode(/<(?:\w+:)?phone>([^<]+)</.exec(xml)[1])); } catch { return null; } })() };
   }
   const tasksOnly = (l) => l.comps.includes('VTODO') && !l.comps.includes('VEVENT');
   async function findList() {
-    if (listUrl) return listUrl;
+    const src = cfg()?.url || 'icloud';
+    if (listUrl && listAt === src) return listUrl;
+    listAt = src;
     const hits = (await lists()).all.filter((l) => tasksOnly(l) && l.name === REM_LIST);
     if (hits.length > 1) throw new Error(`${hits.length} task lists are named "${REM_LIST}"`);
     return (listUrl = hits[0]?.url || '');
@@ -124,10 +141,21 @@ export function makeReminders(h) {
     return describe(await one(val(p, 'UID'))); // what iCloud really holds now
   }
 
+  const phoneNote = (p) => (p ? { phone: { lastFetch: p.at ? h.ilText(new Date(p.at)) : 'never', hasNewest: p.current } } : {});
   const ops = {
+    // A new password for the list's own server. It is made here, kept in this server's vault and written into one event of his
+    // own calendar for him to copy; the answer holds only its SHA-256, which the list's server compares with.
+    async 'rem-newpass'() {
+      if (!own.savePass || !own.note) throw new Error('not available');
+      const ABC = 'abcdefghjkmnpqrstuvwxyz23456789', pick = () => ABC[randomInt(ABC.length)];
+      const pass = Array.from({ length: 5 }, () => Array.from({ length: 4 }, pick).join('')).join('-');
+      own.savePass({ REM_USER: REM_USER, REM_PASS: pass });
+      const event = await own.note(pass);
+      return { saved: true, event, sha256: createHash('sha256').update(REM_USER + ':' + pass).digest('hex') };
+    },
     async 'rem-info'() {
       const l = await lists();
-      return { exists: l.all.some((x) => tasksOnly(x) && x.name === REM_LIST), taskLists: l.all.filter((x) => x.comps.includes('VTODO')).map((x) => ({ name: x.name, comps: x.comps })), eventCalendars: l.all.filter((x) => !x.comps.includes('VTODO')).length, push: l.push, pushkey: l.pushkey };
+      return { exists: l.all.some((x) => tasksOnly(x) && x.name === REM_LIST), taskLists: l.all.filter((x) => x.comps.includes('VTODO')).map((x) => ({ name: x.name, comps: x.comps })), eventCalendars: l.all.filter((x) => !x.comps.includes('VTODO')).length, push: l.push, pushkey: l.pushkey, where: cfg() ? 'own server' : 'iCloud', ...phoneNote(l.phone) };
     },
     async 'rem-mklist'() {
       if (await findList()) return { exists: REM_LIST };

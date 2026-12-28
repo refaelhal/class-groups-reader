@@ -45,3 +45,10 @@ export function vaultAdd(box) {
   writeFileSync(DIR + '/secrets.json', JSON.stringify({ ...vaultSecrets(), ...add }), { mode: 0o600 });
   return Object.keys(add);
 }
+
+/** Saves values made on this server itself (28 Dec: the reminders list's own password). Same file, same permissions. */
+export function vaultSet(add) {
+  mkdirSync(DIR, { recursive: true, mode: 0o700 });
+  writeFileSync(DIR + '/secrets.json', JSON.stringify({ ...vaultSecrets(), ...add }), { mode: 0o600 });
+  return Object.keys(add);
+}

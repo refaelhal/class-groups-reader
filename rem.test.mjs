@@ -91,3 +91,21 @@ test('a phone-made reminder reads well (alarm text is not taken for the notes)',
   const t = parseTodo('BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:1\r\nSUMMARY:a\r\nBEGIN:VALARM\r\nDESCRIPTION:Reminder\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\nEND:VTODO\r\nEND:VCALENDAR', remHelpers.unfold);
   assert.deepEqual(t.props, ['UID:1', 'SUMMARY:a']); assert.equal(t.alarms.length, 1);
 });
+
+test('its own server: used only when configured, never with the iCloud access; the password never shows in an answer', async () => {
+  let conf = null, saved = null, noted = null, iCloudCalls = 0;
+  const calls = [], real = globalThis.fetch;
+  globalThis.fetch = async (url, o) => { calls.push({ url: String(url), auth: o.headers.authorization }); return new Response('', { status: 401 }); };
+  try {
+    const r = makeReminders({ ...remHelpers, home: async () => 'https://x.test/h/', dav: async () => { iCloudCalls++; return new Response('<multistatus xmlns="DAV:"></multistatus>', { status: 207 }); } },
+      { config: () => conf, savePass: (v) => { saved = v; }, note: async (p) => { noted = p; return { uid: 'e' }; } });
+    assert.equal((await r.run({ op: 'rem-info' })).where, 'iCloud');
+    const a = await r.run({ op: 'rem-newpass' });
+    assert.match(saved.REM_PASS, /^([a-z2-9]{4}-){4}[a-z2-9]{4}$/); assert.equal(noted, saved.REM_PASS); assert.ok(!JSON.stringify(a).includes(saved.REM_PASS)); assert.match(a.sha256, /^[0-9a-f]{64}$/);
+    conf = { url: 'https://list.test', user: 'school', pass: saved.REM_PASS };
+    const before = iCloudCalls;
+    await assert.rejects(r.run({ op: 'rem-info' }), /refused the password/);
+    assert.equal(iCloudCalls, before); assert.equal(calls[0].url, 'https://list.test/dav/home/');
+    assert.equal(calls[0].auth, 'Basic ' + Buffer.from('school:' + saved.REM_PASS).toString('base64'));
+  } finally { globalThis.fetch = real; }
+});

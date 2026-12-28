@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { vaultSecrets, vaultAdd } from './vault.mjs';
 import { track, outboxAdd, inboxCopy, ack, pending, outboxCount } from './ledger.mjs';
+import { makeReminders } from './rem.mjs';
 
 const REPO = process.env.WAKE_REPO || 'refaelhal/school-tracker';
 const PR = Number(process.env.WAKE_PR || 293);
@@ -454,7 +455,12 @@ async function sweep(o = {}) { // move every event of the tasks calendar that en
   return { due: list.length, moved: moved.length, failed, skipped, left: Math.max(0, list.length - skipped.length - moved.length - failed.length), items: moved };
 }
 
+// 28 Dec (his ask): the "בית ספר" list of the iPhone's Reminders app, kept with the same iCloud access (rem.mjs).
+export const remHelpers = { dav, home: async () => { await calendars(); return homeUrl; }, ilToUtc, ilText, utc, esc, unesc, fold, unfold, tag, hrefOf, xmlDecode, xmlEsc, readWhen };
+const reminders = makeReminders(remHelpers);
+
 async function run(o) {
+  if (reminders.has(o.op)) return reminders.run(o);
   if (o.op === 'find') {
     if (o.title || o.uid) { const e = await findOne(o); return o.files ? { ...describe(e, o.full), fileTexts: await attachTexts(e.ev) } : describe(e, o.full); }
     return { events: (await eventsOn(o.calendar, o.date, o.to)).map((e) => ({ ...describe(e, o.full), ...(o.to ? { date: readWhen(prop(e.ev, 'DTSTART'))?.slice(0, 10) } : {}) })) };

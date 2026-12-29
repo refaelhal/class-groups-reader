@@ -8,9 +8,9 @@
 //
 // MODE=pair  PHONE=972...  -> asks WhatsApp for an 8-letter pairing code and posts it as this commit's status
 // MODE=run                 -> stays connected (on the server: until a crash or an update restarts it)
-import { unwrap, classify, quotedText } from './msgkind.mjs';
+import { unwrap, classify, quotedText, TYPES } from './msgkind.mjs';
 import { idBook, addPoll, openVote, setVote, addHistoryVotes, summaries, lineOf } from './polls.mjs';
-import makeWASocket, { Browsers, DisconnectReason, useMultiFileAuthState, isJidGroup, fetchLatestWaWebVersion, downloadMediaMessage, decryptPollVote, jidNormalizedUser } from '@whiskeysockets/baileys';
+import makeWASocket, { proto, Browsers, DisconnectReason, useMultiFileAuthState, isJidGroup, fetchLatestWaWebVersion, downloadMediaMessage, decryptPollVote, jidNormalizedUser } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { gzipSync } from 'node:zlib';
 import { execSync, spawn } from 'node:child_process';
@@ -21,6 +21,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, createHash } from 'node:crypto';
 import { wakeAdd, wakeHello, wakeHelloAgain, postDiscover } from './wake.mjs';
 import { cardNumbers, withTeacher } from './teachers.mjs';
+import { readUnknownKinds } from './unknownkind.mjs';
 import { isZombie, backoffMs, historyDecision, shouldRequestFullSync, buildFullHistorySyncRequest, PROBE_MS, PROBE_TIMEOUT_MS, SWEEP_MS, ANCHOR_FETCH_MIN_INTERVAL_MS, GAP_FILL_MIN_GAP_S } from './watchdog.mjs';
 import { startCal, handleOps, postDone } from './cal.mjs';
 import { vaultSecrets } from './vault.mjs';
@@ -229,6 +230,7 @@ const POLLS_FILE = DIR + '/polls.json';
 let polls = {};
 try { polls = JSON.parse(readFileSync(POLLS_FILE, 'utf8')); } catch {}
 const ids = idBook();
+readUnknownKinds(proto, (k) => !!TYPES[k], (t) => console.log('[kind] ' + t));
 let pollsTimer = null;
 function savePolls() { // a burst of votes is one write
   pollsTimer ??= setTimeout(() => { pollsTimer = null; try { mkdirSync(DIR, { recursive: true }); writeFileSync(POLLS_FILE, JSON.stringify(polls), { mode: 0o600 }); } catch {} }, 2000);

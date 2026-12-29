@@ -56,6 +56,10 @@ export function classify(msg) {
     if (type === 'event') text = [(body.isCanceled ? 'CANCELLED: ' : '') + (body.name || ''), body.description, [when(body.startTime), when(body.endTime)].filter(Boolean).join(' - '), body.location?.name].filter(Boolean).join('\n');
     return { kind, type, body, text, ...(type === 'poll' ? { options: (body.options || []).map((o) => o.optionName) } : {}) };
   }
+  // 29 Dec: a kind newer than the WhatsApp library, with the words found in its raw bytes (unknownkind.mjs)
+  // (with no words and no message secret it is WhatsApp's own housekeeping, not something a person wrote)
+  if (msg?.unknownKind && !msg.unknownKind.text && !msg.messageContextInfo?.messageSecret?.length) return null;
+  if (msg?.unknownKind) return { kind: 'field ' + msg.unknownKind.fields.join(','), type: 'other', body: {}, text: msg.unknownKind.text || UNREADABLE, unreadable: !msg.unknownKind.text };
   const other = keys.find((k) => !SILENT.has(k));
   if (other) {
     const text = deepText(msg[other]).join('\n').slice(0, 3000);

@@ -20,6 +20,7 @@ import { mkdirSync, rmSync, readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { randomBytes, createHash } from 'node:crypto';
 import { wakeAdd, wakeHello, wakeHelloAgain, postDiscover } from './wake.mjs';
+import { cardNumbers, withTeacher } from './teachers.mjs';
 import { isZombie, backoffMs, historyDecision, shouldRequestFullSync, buildFullHistorySyncRequest, PROBE_MS, PROBE_TIMEOUT_MS, SWEEP_MS, ANCHOR_FETCH_MIN_INTERVAL_MS, GAP_FILL_MIN_GAP_S } from './watchdog.mjs';
 import { startCal, handleOps, postDone } from './cal.mjs';
 import { vaultSecrets } from './vault.mjs';
@@ -386,6 +387,27 @@ function setSelfCfg(o) {
   if (o.fire) c.fire = { on: !!o.fire.on, id: /^trig_[A-Za-z0-9]+$/.test(o.fire.id || '') ? o.fire.id : (c.fire?.id || '') };
   writeFileSync(SELF_FILE, JSON.stringify(c));
   return { on: c.on, authors: c.authors.length, fire: c.fire || null, token: !!(vaultSecrets().ROUTINE_FIRE_TOKEN || '').trim() };
+}
+// 29 Dec (his "כן, תוסיף"): one more teacher, from a contact card saved in a school chat. Their messages in the groups and
+// their private chat with him count as a teacher's from now on. Answers with counts only, never the number.
+async function teacherAdd({ chat, id, name }) {
+  if (!keep.has(chat)) throw new Error('not one of the school chats');
+  const row = (await list(`msg:${chat}:${id}`)).map((r) => { try { return open(r.v); } catch { return null; } }).find((m) => m && cardNumbers(m.text).length);
+  const numbers = cardNumbers(row?.text);
+  if (numbers.length !== 1) throw new Error(`the card has ${numbers.length} phone numbers, need exactly one`);
+  const pn = numbers[0] + '@s.whatsapp.net';
+  let lid = '';
+  try { lid = (await Promise.race([curSock.signalRepository.lidMapping.getLIDForPN(pn), new Promise((_, no) => setTimeout(() => no(new Error('timeout')), 15_000))])) || ''; } catch (e) { console.log('[teachers] lid: ' + e.message); }
+  const next = withTeacher({ authors: selfCfg().authors || [], keep: [...keep], skip: [...skip] }, { number: numbers[0], lid });
+  ids.link(next.jids);
+  for (const j of next.jids) { groups[j] = { ...groups[j], name: name || groups[j]?.name || '', kind: 'dm' }; if (name) person(j, name); }
+  groupsDirty = true;
+  await put([{ k: 'school', v: seal({ keep: next.keep, skip: next.skip }) }]);
+  setSchool({ keep: next.keep, skip: next.skip });
+  const authors = setSelfCfg({ authors: next.authors }).authors;
+  // what they already wrote: ask his phone for the last messages of the private chat (nothing is sent to the teacher)
+  for (const j of next.jids) try { await curSock.fetchMessageHistory(50, { remoteJid: j, id: '3EB0' + randomBytes(9).toString('hex').toUpperCase(), fromMe: true }, Date.now()); } catch (e) { console.log('[teachers] history: ' + e.message); }
+  return { added: name || true, ids: next.jids.length, hasLid: !!lid, teachers: authors, watched: next.keep.length };
 }
 const selfSent = [];
 const ilClock = (ts) => new Date(ts * 1000).toLocaleTimeString('en-GB', { timeZone: 'Asia/Jerusalem', hour: '2-digit', minute: '2-digit' });
@@ -986,7 +1008,7 @@ function connect() {
         await put([{ k: 'school', v: seal(cur) }]);
         setSchool(cur);
         return { added: jid, name: groups[jid].name || '', watched: cur.keep.length };
-      }, getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr, relink: (o) => relinkNow(o), selfNotify: async (o) => { const r = setSelfCfg(o); if (o.fireTest) { r.fireTest = await fireNow([{ from: 'בדיקה', chatName: 'בדיקת התראה מיידית', ts: Math.floor(Date.now() / 1000), type: 'text', text: 'TEST: this is a test of the instant alert from the server. Post one short Hebrew line saying the instant alert works.' }]); } if (o.test) { await sendSelf('🧪 בדיקה (אוטומטי): מכאן יגיעו אליך הודעות מהמורים בקבוצות בית הספר. אין צורך לענות.'); r.testSent = true; } return r; }, status: async () => {
+      }, teacherAdd, getFile: fileFor, rows: list, school: schoolChats, transcribe: (buf) => transcribe(buf), transcribeError: () => whisperErr, relink: (o) => relinkNow(o), selfNotify: async (o) => { const r = setSelfCfg(o); if (o.fireTest) { r.fireTest = await fireNow([{ from: 'בדיקה', chatName: 'בדיקת התראה מיידית', ts: Math.floor(Date.now() / 1000), type: 'text', text: 'TEST: this is a test of the instant alert from the server. Post one short Hebrew line saying the instant alert works.' }]); } if (o.test) { await sendSelf('🧪 בדיקה (אוטומטי): מכאן יגיעו אליך הודעות מהמורים בקבוצות בית הספר. אין צורך לענות.'); r.testSent = true; } return r; }, status: async () => {
         // 21 Dec: is this linked device still on his account's device list? (numbers only: device slots, never the phone number)
         let devices = null, thisDevice = null, devicesError = '';
         try {

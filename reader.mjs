@@ -720,7 +720,13 @@ export async function fileFor(chat, id, hint = {}) {
   const m = await askPhone(chat, id, hint);
   if (!m) throw new Error('his phone did not send this message again (it can work once a newer message arrives in that chat)');
   const body = mediaBody(m);
-  if (!body) throw new Error('that message has no file');
+  if (!body) {
+    // 29 Dec: a message that came unreadable the first time can be asked for again this way. If the phone's copy has words,
+    // it is saved (the msgs op then reads it); the error says which kind came back (names only, never the text).
+    take(m, false);
+    const c = classify(unwrap(m.message));
+    throw new Error(`that message has no file; the phone's copy is ${c ? c.type + ' (' + c.kind + ')' + (c.unreadable ? ', unreadable' : ', saved') : 'nothing to read'}; parts: ${Object.keys(m.message || {}).filter((k) => m.message[k] != null).join(', ') || 'none'}${m.messageStubType ? ', stub ' + m.messageStubType : ''}${m.message?.protocolMessage ? ', protocol ' + m.message.protocolMessage.type : ''}`);
+  }
   const buf = await download(m);
   const meta = { name: body.fileName || '', mime: body.mimetype || '', from: m.pushName || '', ts: Number(m.messageTimestamp) || 0 };
   keepFile(chat, id, buf, meta);

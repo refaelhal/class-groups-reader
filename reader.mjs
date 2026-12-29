@@ -365,6 +365,7 @@ function take(m, live = false) {
   // (picture saved for Claude, transcript, file text) as a second note once they are ready.
   wake(rec);
   selfNotify(rec, [author, authorAlt], body);
+  if (c.unreadable && keep.has(chat)) readAgain(chat, m);
   if (MEDIA_TYPES.has(rec.type) && !rec.fromMe && keep.has(chat)) {
     // 17 Dec (his "find a way to reach the file, so it doesn't happen next time"): the message itself, with the key that
     // opens its file, is saved the moment it arrives, so the file can still be downloaded later if the first try fails.
@@ -700,6 +701,23 @@ function askPhone(chat, id, hint = {}) {
       }
     })();
   });
+}
+// 29 Dec: a live message that could not be read (a poll by the physics teacher arrived like that, twice in two days). His phone
+// has the readable copy, so it is asked for by itself, up to three times, and the message is then posted again, in full.
+const READ_AGAIN_MS = [5_000, 60_000, 600_000];
+function readAgain(chat, m, n = 0) {
+  if (!SERVER || MODE !== 'run' || n >= READ_AGAIN_MS.length) return;
+  setTimeout(async () => {
+    try {
+      const got = await askPhone(chat, m.key.id, { fromMe: m.key.fromMe, participant: m.key.participant });
+      const c = got && classify(unwrap(got.message));
+      if (!c || c.unreadable) { readAgain(chat, m, n + 1); return; }
+      got.key = m.key; got.pushName ||= m.pushName; got.messageTimestamp ||= m.messageTimestamp;
+      forwardedIds.delete(chat + ':' + m.key.id);
+      console.log('[kind] read again: ' + c.kind);
+      take(got, true);
+    } catch (e) { console.log('[kind] read again failed: ' + e.message); readAgain(chat, m, n + 1); }
+  }, READ_AGAIN_MS[n]).unref?.();
 }
 function mediaBody(m) {
   const msg = unwrap(m.message);

@@ -5,6 +5,7 @@
 // password (from the locked vault), and answers with a result comment (<!-- school-cal-done v1 -->), which wakes Claude.
 // Only his school calendars can be touched (21 Dec: a third one, "פעולות - פנימיה / בית ספר", for trips and school events;
 // 22 Dec: "School" renamed "מטלות בית ספר", plus "מטלות בית ספר - הושלמו" for finished items). Repeating events are never changed. Values are never logged.
+import { filePart, fileUp } from './upload.mjs';
 import { readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -165,11 +166,11 @@ function dispositions(name, mime) {
 let hooks = {};
 const msgRef = (k) => { const m = /^msg:(.+@[a-z.]+):([^:]+)$/.exec(String(k || '')); if (!m) throw new Error('bad message key "' + k + '" (use msg:<chat>:<id>)'); return { chat: m[1], id: m[2] }; };
 async function attachMsgs(href, list) {
-  if (!hooks.getFile) throw new Error('the WhatsApp reader is not connected to the calendar yet');
   const out = [];
   for (const a of list) {
-    const { chat, id } = msgRef(a.msg);
-    const f = await hooks.getFile(chat, id, a);
+    let f;
+    if (a.up) f = fileUp(a.up); // 30 Dec: a file Claude sent in parts (upload.mjs)
+    else { const { chat, id } = msgRef(a.msg); if (!hooks.getFile) throw new Error('the WhatsApp reader is not connected to the calendar yet'); f = await hooks.getFile(chat, id, a); }
     const name = a.name || f.name || 'file';
     const g0 = await dav(href, 'GET');
     const before = attachNames(unfold(await g0.text()));
@@ -503,6 +504,7 @@ async function run(o) {
     return { name: f.name, mime: f.mime, bytes: f.buf.length, source: f.source, text: (await fileText(f.buf, f.name)).slice(o.offset || 0, (o.offset || 0) + (o.budget || 40000)) };
   }
   if (o.op === 'filebin') return fileBin(o);
+  if (o.op === 'filein') return filePart(o); // 30 Dec: one part of a file Claude prepared, for attachMsg {up}
   if (o.op === 'transcribe') { // 21 Dec (his "voice notes"): the transcript of one school voice note or video, made again on demand (read-only)
     if (!hooks.transcribe) throw new Error('transcription is not available');
     const { chat, id } = msgRef(o.msg);
